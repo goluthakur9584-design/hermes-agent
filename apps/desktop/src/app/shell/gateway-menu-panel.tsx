@@ -1,18 +1,21 @@
 import { IconLayoutDashboard } from '@tabler/icons-react'
+import { useEffect, useState } from 'react'
 
 import { StatusDot, type StatusTone } from '@/components/status-dot'
 import { Button } from '@/components/ui/button'
 import { Tip } from '@/components/ui/tooltip'
+import { getLogs } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { Activity, AlertCircle } from '@/lib/icons'
 import type { RuntimeReadinessResult } from '@/lib/runtime-readiness'
 import { cn } from '@/lib/utils'
 import type { StatusResponse } from '@/types/hermes'
 
+const LOG_TAIL = 12
+
 interface GatewayMenuPanelProps {
   gatewayState: string
   inferenceStatus: RuntimeReadinessResult | null
-  logLines: readonly string[]
   onOpenSystem: () => void
   statusSnapshot: StatusResponse | null
 }
@@ -37,12 +40,36 @@ const trimLogLine = (raw: string) => raw.trim().replace(TIMESTAMP_RE, '').replac
 export function GatewayMenuPanel({
   gatewayState,
   inferenceStatus,
-  logLines,
   onOpenSystem,
   statusSnapshot
 }: GatewayMenuPanelProps) {
   const { t } = useI18n()
   const copy = t.shell.gatewayMenu
+  const [logLines, setLogLines] = useState<string[]>([])
+
+  useEffect(() => {
+    let cancelled = false
+
+    void getLogs({ file: 'gui', lines: LOG_TAIL })
+      .then(logs => {
+        if (cancelled) {
+          return
+        }
+
+        setLogLines(logs.lines.map(line => line.trim()).filter(Boolean))
+      })
+      .catch(() => {
+        if (cancelled) {
+          return
+        }
+
+        setLogLines([])
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [])
   const gatewayOpen = gatewayState === 'open'
   const gatewayConnecting = gatewayState === 'connecting'
   const inferenceReady = gatewayOpen && inferenceStatus?.ready === true

@@ -35,8 +35,9 @@ import type {
   SessionMessage,
   SessionSearchResult,
   SessionStoreStats,
-  StatusResponse,
 } from "@/lib/api";
+import { useStatus } from "@/contexts/useStatus";
+import { useVisibilityPolling } from "@/hooks/useVisibilityPolling";
 import { timeAgo } from "@/lib/utils";
 import { Markdown } from "@/components/Markdown";
 import { PlatformsCard } from "@/components/PlatformsCard";
@@ -623,8 +624,10 @@ export default function SessionsPage() {
   const [searching, setSearching] = useState(false);
   const debounceRef = useRef<ReturnType<typeof setTimeout>>(null);
   const logScrollRef = useRef<HTMLPreElement | null>(null);
-  const [status, setStatus] = useState<StatusResponse | null>(null);
-  const [overviewSessions, setOverviewSessions] = useState<SessionInfo[]>([]);
+  const status = useStatus();
+  const [overviewSessions, setOverviewSessions] = useState<
+    SessionInfo[] | null
+  >(null);
   const [view, setView] = useState<SessionsView>("overview");
   // Count of empty (no-message, ended, non-archived) sessions across the
   // entire DB, populated by /api/sessions/empty/count. Used to:
@@ -732,20 +735,13 @@ export default function SessionsPage() {
     refreshEmptyCount();
   }, [loadSessions, page, refreshEmptyCount]);
 
-  useEffect(() => {
-    const loadOverview = () => {
-      api
-        .getStatus()
-        .then(setStatus)
-        .catch(() => {});
-      api
-        .getSessions(50)
-        .then((r) => setOverviewSessions(r.sessions))
-        .catch(() => {});
-    };
-    loadOverview();
-    const id = setInterval(loadOverview, 5000);
-    return () => clearInterval(id);
+  const loadOverviewSessions = useCallback(async () => {
+    try {
+      const r = await api.getSessions(50);
+      setOverviewSessions(r.sessions);
+    } catch {
+      // Keep last known overview sessions across transient errors.
+    }
   }, []);
 
   useEffect(() => {
@@ -987,7 +983,7 @@ export default function SessionsPage() {
           prev.map((s) => (s.id === id ? { ...s, title } : s)),
         );
         setOverviewSessions((prev) =>
-          prev.map((s) => (s.id === id ? { ...s, title } : s)),
+          prev ? prev.map((s) => (s.id === id ? { ...s, title } : s)) : prev,
         );
         showToast("Session renamed", "success");
         loadStats();
@@ -1069,7 +1065,7 @@ export default function SessionsPage() {
   const platformEntries = status
     ? Object.entries(status.gateway_platforms ?? {})
     : [];
-  const recentSessions = overviewSessions
+  const recentSessions = (overviewSessions ?? [])
     .filter((s) => !s.is_active)
     .slice(0, 5);
 
@@ -1078,6 +1074,10 @@ export default function SessionsPage() {
     platformEntries.length > 0 || recentSessions.length > 0;
   const showList = view === "list" || isSearching || !showOverviewTab;
   const showPagination = showList && !searchResults && total > PAGE_SIZE;
+
+  const shouldPollOverview =
+    !showList || (overviewSessions === null && view === "overview" && !isSearching);
+  useVisibilityPolling(loadOverviewSessions, 5_000, shouldPollOverview);
 
   useEffect(() => {
     if (isSearching) setView("list");

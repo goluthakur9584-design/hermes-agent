@@ -16,6 +16,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@nous-research/ui/ui/c
 import { Label } from "@nous-research/ui/ui/components/label";
 import { useI18n } from "@/i18n";
 import { usePageHeader } from "@/contexts/usePageHeader";
+import { useVisibilityPolling } from "@/hooks/useVisibilityPolling";
 import { PluginSlot } from "@/plugins";
 
 const FILES = ["agent", "errors", "gateway"] as const;
@@ -65,13 +66,15 @@ export default function LogsPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const inFlightCountRef = useRef(0);
   const { t } = useI18n();
   const { setAfterTitle, setEnd } = usePageHeader();
 
   const fetchLogs = useCallback(() => {
+    inFlightCountRef.current += 1;
     setLoading(true);
     setError(null);
-    api
+    return api
       .getLogs({ file, lines: lineCount, level, component })
       .then((resp) => {
         setLines(resp.lines);
@@ -82,8 +85,18 @@ export default function LogsPage() {
         }, 50);
       })
       .catch((err) => setError(String(err)))
-      .finally(() => setLoading(false));
+      .finally(() => {
+        inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+        setLoading(false);
+      });
   }, [file, lineCount, level, component]);
+
+  const pollLogs = useCallback(() => {
+    if (inFlightCountRef.current > 0) {
+      return;
+    }
+    return fetchLogs();
+  }, [fetchLogs]);
 
   useLayoutEffect(() => {
     setAfterTitle(
@@ -144,14 +157,10 @@ export default function LogsPage() {
   ]);
 
   useEffect(() => {
-    fetchLogs();
+    void fetchLogs();
   }, [fetchLogs]);
 
-  useEffect(() => {
-    if (!autoRefresh) return;
-    const interval = setInterval(fetchLogs, 5000);
-    return () => clearInterval(interval);
-  }, [autoRefresh, fetchLogs]);
+  useVisibilityPolling(pollLogs, 5_000, autoRefresh, { immediate: false });
 
   return (
     <div className="flex min-w-0 max-w-full flex-col gap-4">
