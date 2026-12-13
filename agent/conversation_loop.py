@@ -47,8 +47,9 @@ from agent.message_sanitization import (
 )
 from agent.model_metadata import (
     MINIMUM_CONTEXT_LENGTH,
-    estimate_messages_tokens_rough,
+    estimate_messages_tokens_and_chars_rough,
     estimate_request_tokens_rough,
+    estimate_tools_tokens_rough,
     get_context_length_from_provider_error,
     parse_available_output_tokens_from_error,
     save_context_length,
@@ -71,9 +72,15 @@ logger = logging.getLogger(__name__)
 INTERRUPT_WAITING_FOR_MODEL_PREFIX = "Operation interrupted: waiting for model response ("
 
 
-def _ollama_context_limit_error(agent: Any, request_tokens: int) -> Optional[str]:
+def _ollama_context_limit_error(
+    agent: Any,
+    request_tokens: Optional[int] = None,
+    *,
+    approx_message_tokens: Optional[int] = None,
+) -> Optional[str]:
     """Return a user-facing error when Ollama is loaded with too little context."""
-    if not getattr(agent, "tools", None):
+    tools = getattr(agent, "tools", None)
+    if not tools:
         return None
 
     runtime_ctx = getattr(agent, "_ollama_num_ctx", None)
@@ -82,10 +89,13 @@ def _ollama_context_limit_error(agent: Any, request_tokens: int) -> Optional[str
     if runtime_ctx >= MINIMUM_CONTEXT_LENGTH:
         return None
 
+    if request_tokens is None:
+        request_tokens = (approx_message_tokens or 0) + estimate_tools_tokens_rough(tools)
+
     model = getattr(agent, "model", "") or "the selected model"
     base_url = getattr(agent, "base_url", "") or "unknown base URL"
     provider = getattr(agent, "provider", "") or "unknown"
-    tool_count = len(getattr(agent, "tools", None) or [])
+    tool_count = len(tools)
 
     logger.warning(
         "Ollama runtime context too small for Hermes tool use: "
@@ -744,15 +754,22 @@ def run_conversation(
         # the OpenAI SDK. Sanitizing here prevents the 3-retry cycle.
         _sanitize_messages_surrogates(api_messages)
 
-        # Calculate approximate request size for logging
-        total_chars = sum(len(str(msg)) for msg in api_messages)
-        approx_tokens = estimate_messages_tokens_rough(api_messages)
-        approx_request_tokens = estimate_request_tokens_rough(
-            api_messages, tools=agent.tools or None
+        # Check once per iteration whether pre_api_request hooks need raw char count
+        _has_pre_api_request_hook = False
+        try:
+            from hermes_cli.plugins import has_hook as _has_plugin_hook
+            _has_pre_api_request_hook = bool(_has_plugin_hook("pre_api_request"))
+        except Exception:
+            pass
+
+        # Single-pass approximate request size; only compute raw total_chars when needed
+        _need_total_chars = (not agent.quiet_mode) or _has_pre_api_request_hook
+        approx_tokens, total_chars = estimate_messages_tokens_and_chars_rough(
+            api_messages, include_raw_chars=_need_total_chars
         )
 
         _runtime_context_error = _ollama_context_limit_error(
-            agent, approx_request_tokens
+            agent, approx_message_tokens=approx_tokens
         )
         if _runtime_context_error:
             final_response = _runtime_context_error
@@ -895,12 +912,9 @@ def run_conversation(
                     _original_api_kwargs = dict(api_kwargs)
                     _llm_middleware_trace = []
 
-                try:
-                    from hermes_cli.plugins import (
-                        has_hook,
-                        invoke_hook as _invoke_hook,
-                    )
-                    if has_hook("pre_api_request"):
+                if _has_pre_api_request_hook:
+                    try:
+                        from hermes_cli.plugins import invoke_hook as _invoke_hook
                         request_messages = api_kwargs.get("messages")
                         if not isinstance(request_messages, list):
                             request_messages = api_kwargs.get("input")
@@ -949,8 +963,8 @@ def run_conversation(
                             middleware_trace=list(_llm_middleware_trace),
                             request=_request_payload,
                         )
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
 
                 if env_var_enabled("HERMES_DUMP_REQUESTS"):
                     agent._dump_api_request_debug(api_kwargs, reason="preflight")

@@ -3410,6 +3410,165 @@ class TestRunConversation:
         assert not agent.client.chat.completions.create.called
         assert "Ollama runtime context too small for Hermes tool use" in caplog.text
         assert "runtime_context=4096" in caplog.text
+        assert "estimated_request_tokens=" in caplog.text
+
+    def test_ollama_small_runtime_context_logs_exact_estimated_request_tokens(self, agent, caplog):
+        """Deferred Ollama context error must log the exact estimated_request_tokens value."""
+        from agent.model_metadata import estimate_request_tokens_rough
+
+        self._setup_agent(agent)
+        agent.model = "qwen3.5:9b"
+        agent.provider = "custom"
+        agent.base_url = "http://host.docker.internal:11434/v1"
+        agent._ollama_num_ctx = 4096
+
+        captured_api_messages = []
+        from agent.model_metadata import estimate_messages_tokens_and_chars_rough as real_estimator
+
+        def _spy_estimator(msgs, *, include_raw_chars=False):
+            captured_api_messages.append(list(msgs))
+            return real_estimator(msgs, include_raw_chars=include_raw_chars)
+
+        with (
+            patch(
+                "agent.conversation_loop.estimate_messages_tokens_and_chars_rough",
+                side_effect=_spy_estimator,
+            ),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+            caplog.at_level(logging.WARNING, logger="agent.conversation_loop"),
+        ):
+            result = agent.run_conversation("Call ps -aux")
+
+        assert result["turn_exit_reason"] == "ollama_runtime_context_too_small"
+        assert len(captured_api_messages) == 1
+        expected_req_tokens = estimate_request_tokens_rough(
+            captured_api_messages[0], tools=agent.tools or None
+        )
+        assert f"estimated_request_tokens={expected_req_tokens}" in caplog.text
+
+    def test_quiet_mode_no_hook_single_pass_skips_total_chars_and_tool_stringification(self, agent):
+        """Quiet mode without pre_api_request hook performs 1 message pass, 0 raw char passes, and 0 tool stringifications."""
+        self._setup_agent(agent)
+        agent.quiet_mode = True
+        agent._ollama_num_ctx = None
+        agent.client.chat.completions.create.return_value = _mock_response(
+            content="Done",
+            finish_reason="stop",
+        )
+
+        from agent.model_metadata import estimate_messages_tokens_and_chars_rough as real_estimator
+
+        calls = []
+
+        def _spy_estimator(msgs, *, include_raw_chars=False):
+            calls.append((len(msgs), include_raw_chars))
+            return real_estimator(msgs, include_raw_chars=include_raw_chars)
+
+        with (
+            patch("hermes_cli.plugins.has_hook", return_value=False),
+            patch(
+                "agent.conversation_loop.estimate_messages_tokens_and_chars_rough",
+                side_effect=_spy_estimator,
+            ),
+            patch("agent.conversation_loop.estimate_request_tokens_rough") as mock_req_est,
+            patch("agent.conversation_loop.estimate_tools_tokens_rough") as mock_tools_est,
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("hello")
+
+        assert result["final_response"] == "Done"
+        assert len(calls) == 1
+        assert calls[0][1] is False  # include_raw_chars=False -> zero raw total_chars pass
+        assert mock_req_est.call_count == 0
+        assert mock_tools_est.call_count == 0
+
+    def test_healthy_ollama_session_skips_tool_schema_stringification(self, agent):
+        """Healthy Ollama session (_ollama_num_ctx >= MINIMUM_CONTEXT_LENGTH) skips tool schema stringification."""
+        self._setup_agent(agent)
+        agent.quiet_mode = True
+        agent._ollama_num_ctx = 65536
+        agent.client.chat.completions.create.return_value = _mock_response(
+            content="Healthy Ollama",
+            finish_reason="stop",
+        )
+
+        with (
+            patch("hermes_cli.plugins.has_hook", return_value=False),
+            patch("agent.conversation_loop.estimate_tools_tokens_rough") as mock_tools_est,
+            patch("agent.conversation_loop.estimate_request_tokens_rough") as mock_req_est,
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("hello")
+
+        assert result["final_response"] == "Healthy Ollama"
+        assert mock_tools_est.call_count == 0
+        assert mock_req_est.call_count == 0
+
+    def test_verbose_and_pre_api_request_hook_match_baseline_counts(self, agent):
+        """Verbose mode and pre_api_request hook receive exact approx_tokens and total_chars."""
+        from agent.model_metadata import (
+            estimate_messages_tokens_and_chars_rough as real_estimator,
+            estimate_messages_tokens_rough,
+        )
+
+        self._setup_agent(agent)
+        agent.quiet_mode = False
+        agent.client.chat.completions.create.return_value = _mock_response(
+            content="Verbose ok",
+            finish_reason="stop",
+        )
+
+        captured_api_messages = []
+        vprint_lines = []
+        hook_calls = []
+
+        def _spy_estimator(msgs, *, include_raw_chars=False):
+            captured_api_messages.append((list(msgs), include_raw_chars))
+            return real_estimator(msgs, include_raw_chars=include_raw_chars)
+
+        def _record_hook(name, **kwargs):
+            hook_calls.append((name, kwargs))
+            return []
+
+        with (
+            patch(
+                "agent.conversation_loop.estimate_messages_tokens_and_chars_rough",
+                side_effect=_spy_estimator,
+            ),
+            patch(
+                "hermes_cli.plugins.has_hook",
+                side_effect=lambda name: name == "pre_api_request",
+            ),
+            patch("hermes_cli.plugins.invoke_hook", side_effect=_record_hook),
+            patch.object(agent, "_vprint", side_effect=lambda msg, **kw: vprint_lines.append(msg)),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("check verbose counts")
+
+        assert result["final_response"] == "Verbose ok"
+        assert len(captured_api_messages) == 1
+        msgs_seen, include_raw = captured_api_messages[0]
+        assert include_raw is True
+
+        expected_tokens = estimate_messages_tokens_rough(msgs_seen)
+        expected_chars = sum(len(str(m)) for m in msgs_seen)
+
+        pre_calls = [kw for name, kw in hook_calls if name == "pre_api_request"]
+        assert len(pre_calls) == 1
+        assert pre_calls[0]["approx_input_tokens"] == expected_tokens
+        assert pre_calls[0]["request_char_count"] == expected_chars
+        assert any(
+            f"~{expected_tokens:,} tokens (~{expected_chars:,} chars)" in line
+            for line in vprint_lines
+        )
 
     def test_tool_calls_then_stop(self, agent):
         self._setup_agent(agent)
