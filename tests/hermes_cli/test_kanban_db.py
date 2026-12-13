@@ -4372,3 +4372,153 @@ def test_bare_connect_does_not_close_on_context_exit(tmp_path):
     # Still usable after with-block exit (the leak).
     conn.execute("SELECT 1").fetchone()
     conn.close()  # explicit close to avoid leaking THIS test
+
+
+# ---------------------------------------------------------------------------
+# init_db cached fast path & force=True
+# ---------------------------------------------------------------------------
+
+
+def test_init_db_fast_path_skips_connect_and_integrity_check(tmp_path, monkeypatch):
+    """Repeated init_db(..., force=False) returns immediately when cached and present."""
+    db_path = tmp_path / "kanban.db"
+    kb._INITIALIZED_PATHS.discard(str(db_path.resolve()))
+    assert kb.init_db(db_path=db_path) == db_path
+    assert str(db_path.resolve()) in kb._INITIALIZED_PATHS
+
+    connect_calls: list[object] = []
+    guard_calls: list[object] = []
+    sqlite_connect_calls: list[object] = []
+
+    def _fail_connect(*args, **kwargs):
+        connect_calls.append((args, kwargs))
+        raise AssertionError("connect() must not be called on init_db fast path")
+
+    def _fail_guard(*args, **kwargs):
+        guard_calls.append((args, kwargs))
+        raise AssertionError("_guard_existing_db_is_healthy() must not run on fast path")
+
+    def _fail_sqlite_connect(*args, **kwargs):
+        sqlite_connect_calls.append((args, kwargs))
+        raise AssertionError("_sqlite_connect() must not be called on fast path")
+
+    monkeypatch.setattr(kb, "connect", _fail_connect)
+    monkeypatch.setattr(kb, "_guard_existing_db_is_healthy", _fail_guard)
+    monkeypatch.setattr(kb, "_sqlite_connect", _fail_sqlite_connect)
+
+    assert kb.init_db(db_path=db_path) == db_path
+    assert kb.init_db(db_path=db_path, force=False) == db_path
+    assert connect_calls == []
+    assert guard_calls == []
+    assert sqlite_connect_calls == []
+
+
+def test_init_db_force_true_evicts_cache_and_reruns_migrations(tmp_path, monkeypatch):
+    """init_db(..., force=True) must evict _INITIALIZED_PATHS and re-run integrity check + migrations."""
+    db_path = tmp_path / "kanban.db"
+    kb._INITIALIZED_PATHS.discard(str(db_path.resolve()))
+    kb.init_db(db_path=db_path)
+
+    # Inject a legacy event kind directly so we can verify migration execution.
+    with kb.connect_closing(db_path=db_path) as conn:
+        tid = kb.create_task(conn, title="legacy-event-test")
+        with kb.write_txn(conn):
+            conn.execute(
+                "INSERT INTO task_events (task_id, kind, payload, created_at) "
+                "VALUES (?, 'ready', NULL, ?)",
+                (tid, int(time.time())),
+            )
+
+    real_guard = kb._guard_existing_db_is_healthy
+    real_migrate = kb._migrate_add_optional_columns
+    real_sqlite_connect = kb._sqlite_connect
+    guard_saw_uncached: list[bool] = []
+    migrate_calls = 0
+    integrity_checks: list[str] = []
+
+    def _spy_guard(path: Path) -> None:
+        guard_saw_uncached.append(str(path.resolve()) not in kb._INITIALIZED_PATHS)
+        return real_guard(path)
+
+    def _spy_migrate(conn: sqlite3.Connection) -> None:
+        nonlocal migrate_calls
+        migrate_calls += 1
+        return real_migrate(conn)
+
+    def _spy_sqlite_connect(path: Path):
+        conn = real_sqlite_connect(path)
+
+        def _trace(sql: str) -> None:
+            if "integrity_check" in sql.lower():
+                integrity_checks.append(sql)
+
+        conn.set_trace_callback(_trace)
+        return conn
+
+    monkeypatch.setattr(kb, "_guard_existing_db_is_healthy", _spy_guard)
+    monkeypatch.setattr(kb, "_migrate_add_optional_columns", _spy_migrate)
+    monkeypatch.setattr(kb, "_sqlite_connect", _spy_sqlite_connect)
+
+    # Default force=False takes fast path: no integrity check, no migration.
+    kb.init_db(db_path=db_path)
+    assert guard_saw_uncached == []
+    assert migrate_calls == 0
+    assert integrity_checks == []
+
+    # Explicit force=True evicts cache, runs integrity_check, and re-runs migrations.
+    kb.init_db(db_path=db_path, force=True)
+    assert guard_saw_uncached == [True]
+    assert migrate_calls == 1
+    assert len(integrity_checks) == 1
+    assert str(db_path.resolve()) in kb._INITIALIZED_PATHS
+
+    with kb.connect_closing(db_path=db_path) as conn:
+        kinds = [
+            r["kind"]
+            for r in conn.execute(
+                "SELECT kind FROM task_events WHERE task_id = ?", (tid,)
+            ).fetchall()
+        ]
+    assert "ready" not in kinds
+    assert "promoted" in kinds
+
+
+def test_init_db_recovers_when_cached_file_deleted_or_truncated(tmp_path):
+    """Deleting or zeroing a cached DB file must trigger recreation on next init_db()."""
+    db_path = tmp_path / "kanban.db"
+    resolved = str(db_path.resolve())
+    kb._INITIALIZED_PATHS.discard(resolved)
+    kb.init_db(db_path=db_path)
+    assert resolved in kb._INITIALIZED_PATHS
+    assert db_path.exists() and db_path.stat().st_size > 0
+
+    # Delete the DB file (and WAL/SHM sidecars) while the path stays cached.
+    for suffix in ("", "-wal", "-shm"):
+        candidate = db_path.parent / (db_path.name + suffix)
+        if candidate.exists():
+            candidate.unlink()
+    assert not db_path.exists()
+    assert resolved in kb._INITIALIZED_PATHS
+
+    # init_db() with default force=False must detect the missing file and recreate it.
+    kb.init_db(db_path=db_path)
+    assert db_path.exists() and db_path.stat().st_size > 0
+    with kb.connect_closing(db_path=db_path) as conn:
+        tid = kb.create_task(conn, title="recreated-after-delete")
+        assert kb.get_task(conn, tid) is not None
+
+    # Truncating to 0 bytes must also bypass the fast path and recreate schema.
+    for suffix in ("-wal", "-shm"):
+        candidate = db_path.parent / (db_path.name + suffix)
+        if candidate.exists():
+            candidate.unlink()
+    db_path.write_bytes(b"")
+    assert db_path.stat().st_size == 0
+    assert resolved in kb._INITIALIZED_PATHS
+
+    kb.init_db(db_path=db_path)
+    assert db_path.stat().st_size > 0
+    with kb.connect_closing(db_path=db_path) as conn:
+        tid = kb.create_task(conn, title="recreated-after-truncate")
+        assert kb.get_task(conn, tid) is not None
+
