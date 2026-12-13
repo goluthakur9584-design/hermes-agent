@@ -4957,12 +4957,15 @@ def _(rid, params: dict) -> dict:
             parent_session_id=old_key,
             cwd=_session_cwd(session),
         )
-        for msg in history:
-            db.append_message(
-                session_id=new_key,
-                role=msg.get("role", "user"),
-                content=msg.get("content"),
-            )
+        if history:
+            batch = [
+                {
+                    "role": msg.get("role", "user"),
+                    "content": msg.get("content"),
+                }
+                for msg in history
+            ]
+            db.append_messages(new_key, batch)
         db.set_session_title(new_key, title)
     except Exception as e:
         if lease is not None:

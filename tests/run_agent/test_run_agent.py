@@ -6176,8 +6176,9 @@ class TestPersistUserMessageOverride:
         agent._persist_session(messages, [])
 
         assert messages[0]["content"] == "Hello there"
-        first_db_write = agent._session_db.append_message.call_args_list[0].kwargs
-        assert first_db_write["content"] == "Hello there"
+        agent._session_db.append_messages.assert_called_once()
+        _session_id, batch = agent._session_db.append_messages.call_args.args
+        assert batch[0]["content"] == "Hello there"
 
 
 class TestReasoningReplayForStrictProviders:

@@ -4082,3 +4082,194 @@ class TestListCronJobRuns:
         detail = " ".join(row[-1] for row in plan)
         assert "USING INDEX" in detail or "USING COVERING INDEX" in detail, detail
         assert "idx_sessions_source" in detail, detail
+
+
+class TestAppendMessages:
+    """Unit tests for SessionDB.append_messages single-transaction batch writes."""
+
+    def test_append_messages_inserts_in_order_and_returns_row_ids(self, db):
+        db.create_session(session_id="s_batch", source="cli")
+        messages = [
+            {"role": "user", "content": f"message {i}"}
+            for i in range(10)
+        ]
+
+        row_ids = db.append_messages("s_batch", messages)
+
+        assert len(row_ids) == 10
+        assert all(isinstance(rid, int) for rid in row_ids)
+        assert row_ids == sorted(row_ids)
+        assert len(set(row_ids)) == 10
+
+        stored = db.get_messages("s_batch")
+        assert [m["id"] for m in stored] == row_ids
+        assert [m["content"] for m in stored] == [f"message {i}" for i in range(10)]
+        timestamps = [m["timestamp"] for m in stored]
+        assert timestamps == sorted(timestamps)
+        assert all(timestamps[i] < timestamps[i + 1] for i in range(len(timestamps) - 1))
+
+    def test_append_messages_matches_append_message_rows_and_counters(self, db):
+        db.create_session(session_id="s_single", source="cli")
+        db.create_session(session_id="s_batch", source="cli")
+
+        multimodal = [
+            {"type": "text", "text": "Look at this"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}},
+        ]
+        tool_calls_list = [
+            {"id": "tc1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}},
+            {"id": "tc2", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+        ]
+        sample_messages = [
+            {
+                "role": "user",
+                "content": multimodal,
+                "platform_message_id": "pm-1",
+                "observed": True,
+                "token_count": 12,
+            },
+            {
+                "role": "assistant",
+                "content": "Running tools",
+                "tool_calls": tool_calls_list,
+                "finish_reason": "tool_calls",
+                "reasoning": "step by step",
+                "reasoning_content": "scratchpad",
+                "reasoning_details": [{"type": "summary", "text": "plan"}],
+                "codex_reasoning_items": [{"id": "r1", "type": "reasoning"}],
+                "codex_message_items": [{"id": "m1", "type": "message"}],
+                "observed": False,
+            },
+            {
+                "role": "tool",
+                "content": "tool output",
+                "tool_name": "terminal",
+                "tool_call_id": "tc1",
+            },
+            {
+                "role": "assistant",
+                "content": "Done",
+                "tool_calls": {"name": "single_dict_call"},
+                "finish_reason": "stop",
+            },
+        ]
+
+        for msg in sample_messages:
+            db.append_message("s_single", **msg)
+        db.append_messages("s_batch", sample_messages)
+
+        single_sess = db.get_session("s_single")
+        batch_sess = db.get_session("s_batch")
+        assert batch_sess["message_count"] == single_sess["message_count"] == 4
+        assert batch_sess["tool_call_count"] == single_sess["tool_call_count"] == 3
+
+        single_rows = db.get_messages("s_single")
+        batch_rows = db.get_messages("s_batch")
+        assert len(batch_rows) == len(single_rows) == 4
+        compare_keys = (
+            "role",
+            "content",
+            "tool_call_id",
+            "tool_calls",
+            "tool_name",
+            "token_count",
+            "finish_reason",
+            "reasoning",
+            "reasoning_content",
+            "reasoning_details",
+            "codex_reasoning_items",
+            "codex_message_items",
+            "platform_message_id",
+            "observed",
+        )
+        for s_row, b_row in zip(single_rows, batch_rows):
+            for key in compare_keys:
+                assert b_row[key] == s_row[key], f"Mismatch on {key}: {b_row[key]!r} != {s_row[key]!r}"
+
+        # Verify observed is stored as integer 1/0 in SQLite
+        raw_observed = [
+            r[0]
+            for r in db._conn.execute(
+                "SELECT observed FROM messages WHERE session_id = ? ORDER BY id",
+                ("s_batch",),
+            ).fetchall()
+        ]
+        assert raw_observed == [1, 0, 0, 0]
+
+    def test_append_messages_populates_fts5_and_trigram(self, db):
+        db.create_session(session_id="s_fts", source="cli")
+        db.append_messages(
+            "s_fts",
+            [
+                {"role": "user", "content": "Investigate quantum_flux_capacitor failure"},
+                {"role": "assistant", "content": "Patched xylophone_resonator module"},
+            ],
+        )
+
+        # Standard FTS5 search
+        results = db.search_messages("quantum_flux_capacitor")
+        assert len(results) == 1
+        assert results[0]["session_id"] == "s_fts"
+
+        # Direct FTS5 table check
+        fts_count = db._conn.execute(
+            "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH ?",
+            ("xylophone_resonator",),
+        ).fetchone()[0]
+        assert fts_count == 1
+
+        # Trigram FTS5 table check
+        has_trigram = db._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages_fts_trigram'"
+        ).fetchone()
+        assert has_trigram is not None
+        trigram_count = db._conn.execute(
+            "SELECT COUNT(*) FROM messages_fts_trigram WHERE messages_fts_trigram MATCH ?",
+            ("flux_cap",),
+        ).fetchone()[0]
+        assert trigram_count == 1
+
+    def test_append_messages_empty_list_is_noop(self, db):
+        db.create_session(session_id="s_empty", source="cli")
+        write_calls = 0
+        orig_execute_write = db._execute_write
+
+        def _counting_execute_write(fn):
+            nonlocal write_calls
+            write_calls += 1
+            return orig_execute_write(fn)
+
+        db._execute_write = _counting_execute_write
+        try:
+            result = db.append_messages("s_empty", [])
+        finally:
+            db._execute_write = orig_execute_write
+
+        assert result == []
+        assert write_calls == 0
+        assert db.get_messages("s_empty") == []
+        assert db.get_session("s_empty")["message_count"] == 0
+
+    def test_append_messages_rolls_back_atomically_on_error(self, db):
+        db.create_session(session_id="s_rollback", source="cli")
+        db.append_message("s_rollback", role="user", content="seed message")
+
+        # SQLite enforces NOT NULL on messages.role; passing role=None on a later
+        # message inside the batch must fail and roll back earlier rows in the batch.
+        bad_batch = [
+            {"role": "user", "content": "first in batch"},
+            {"role": "assistant", "content": "second in batch", "tool_calls": [{"id": "t1"}]},
+            {"role": None, "content": "invalid null role"},
+        ]
+
+        with pytest.raises(sqlite3.IntegrityError):
+            db.append_messages("s_rollback", bad_batch)
+
+        stored = db.get_messages("s_rollback")
+        assert len(stored) == 1
+        assert stored[0]["content"] == "seed message"
+
+        session = db.get_session("s_rollback")
+        assert session["message_count"] == 1
+        assert session["tool_call_count"] == 0
+

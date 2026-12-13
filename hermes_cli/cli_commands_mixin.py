@@ -849,17 +849,20 @@ class CLICommandsMixin:
             return
 
         # Copy conversation history to the new session
-        for msg in self.conversation_history:
+        if self.conversation_history:
             try:
-                self._session_db.append_message(
-                    session_id=new_session_id,
-                    role=msg.get("role", "user"),
-                    content=msg.get("content"),
-                    tool_name=msg.get("tool_name") or msg.get("name"),
-                    tool_calls=msg.get("tool_calls"),
-                    tool_call_id=msg.get("tool_call_id"),
-                    reasoning=msg.get("reasoning"),
-                )
+                batch = [
+                    {
+                        "role": msg.get("role", "user"),
+                        "content": msg.get("content"),
+                        "tool_name": msg.get("tool_name") or msg.get("name"),
+                        "tool_calls": msg.get("tool_calls"),
+                        "tool_call_id": msg.get("tool_call_id"),
+                        "reasoning": msg.get("reasoning"),
+                    }
+                    for msg in self.conversation_history
+                ]
+                self._session_db.append_messages(new_session_id, batch)
             except Exception:
                 pass  # Best-effort copy
 

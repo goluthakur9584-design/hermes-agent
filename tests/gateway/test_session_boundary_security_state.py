@@ -208,16 +208,17 @@ async def test_branch_preserves_persisted_assistant_metadata():
     result = await runner._handle_branch_command(_make_event("/branch"))
 
     assert "Branched to" in result
-    append_calls = runner._session_db.append_message.call_args_list
-    assert len(append_calls) == 2
-    assistant_kwargs = append_calls[1].kwargs
-    assert assistant_kwargs["role"] == "assistant"
-    assert assistant_kwargs["finish_reason"] == "stop"
-    assert assistant_kwargs["reasoning"] == "thinking"
-    assert assistant_kwargs["reasoning_content"] == "provider scratchpad"
-    assert assistant_kwargs["reasoning_details"] == [{"type": "summary", "text": "step"}]
-    assert assistant_kwargs["codex_reasoning_items"] == [{"id": "r1", "type": "reasoning"}]
-    assert assistant_kwargs["codex_message_items"] == [{"id": "m1", "type": "message"}]
+    runner._session_db.append_messages.assert_called_once()
+    _new_sid, batch = runner._session_db.append_messages.call_args.args
+    assert len(batch) == 2
+    assistant_msg = batch[1]
+    assert assistant_msg["role"] == "assistant"
+    assert assistant_msg["finish_reason"] == "stop"
+    assert assistant_msg["reasoning"] == "thinking"
+    assert assistant_msg["reasoning_content"] == "provider scratchpad"
+    assert assistant_msg["reasoning_details"] == [{"type": "summary", "text": "step"}]
+    assert assistant_msg["codex_reasoning_items"] == [{"id": "r1", "type": "reasoning"}]
+    assert assistant_msg["codex_message_items"] == [{"id": "m1", "type": "message"}]
 
 
 def test_clear_session_boundary_security_state_is_scoped():

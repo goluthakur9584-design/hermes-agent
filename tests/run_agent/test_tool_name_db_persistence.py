@@ -27,7 +27,7 @@ def _make_agent(session_db):
 
 def test_tool_name_persisted_to_session_db():
     """tool_name set by make_tool_result_message must be passed through to
-    append_message so the column is populated on first flush to the session DB."""
+    append_messages so the column is populated on first flush to the session DB."""
     session_db = MagicMock()
     agent = _make_agent(session_db)
 
@@ -37,9 +37,8 @@ def test_tool_name_persisted_to_session_db():
     ]
     agent._flush_messages_to_session_db(messages)
 
-    tool_appends = [
-        c for c in session_db.append_message.call_args_list
-        if c.kwargs.get("role") == "tool"
-    ]
+    session_db.append_messages.assert_called_once()
+    _session_id, batch = session_db.append_messages.call_args.args
+    tool_appends = [m for m in batch if m.get("role") == "tool"]
     assert len(tool_appends) == 1
-    assert tool_appends[0].kwargs["tool_name"] == "terminal"
+    assert tool_appends[0]["tool_name"] == "terminal"

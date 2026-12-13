@@ -25,7 +25,7 @@ from pathlib import Path
 
 from agent.memory_manager import sanitize_context
 from hermes_constants import get_hermes_home
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 
 logger = logging.getLogger(__name__)
 
@@ -2451,6 +2451,119 @@ class SessionDB:
                     (session_id,),
                 )
             return msg_id
+
+        return self._execute_write(_do)
+
+    def append_messages(
+        self,
+        session_id: str,
+        messages: Sequence[Dict[str, Any]],
+    ) -> List[int]:
+        """
+        Append multiple messages to a session in a single SQLite transaction.
+
+        Returns the list of inserted message row IDs in insertion order.
+        Returns ``[]`` immediately without acquiring the write lock when
+        ``messages`` is empty.
+
+        Performs all JSON serialization, multimodal content encoding, and
+        tool-call counting before entering ``_execute_write`` so lock hold time
+        is minimized. Updates ``sessions.message_count`` (and
+        ``sessions.tool_call_count``) once per batch.
+        """
+        if not messages:
+            return []
+
+        prepared_rows = []
+        total_tool_calls = 0
+        for msg in messages:
+            role = msg.get("role", "unknown")
+            tool_calls = msg.get("tool_calls")
+            reasoning_details = msg.get("reasoning_details")
+            codex_reasoning_items = msg.get("codex_reasoning_items")
+            codex_message_items = msg.get("codex_message_items")
+
+            reasoning_details_json = (
+                json.dumps(reasoning_details) if reasoning_details else None
+            )
+            codex_items_json = (
+                json.dumps(codex_reasoning_items) if codex_reasoning_items else None
+            )
+            codex_message_items_json = (
+                json.dumps(codex_message_items) if codex_message_items else None
+            )
+            tool_calls_json = json.dumps(tool_calls) if tool_calls else None
+            stored_content = self._encode_content(msg.get("content"))
+
+            if tool_calls is not None:
+                total_tool_calls += (
+                    len(tool_calls) if isinstance(tool_calls, list) else 1
+                )
+
+            prepared_rows.append(
+                (
+                    role,
+                    stored_content,
+                    msg.get("tool_call_id"),
+                    tool_calls_json,
+                    msg.get("tool_name"),
+                    msg.get("token_count"),
+                    msg.get("finish_reason"),
+                    msg.get("reasoning"),
+                    msg.get("reasoning_content"),
+                    reasoning_details_json,
+                    codex_items_json,
+                    codex_message_items_json,
+                    msg.get("platform_message_id"),
+                    1 if msg.get("observed") else 0,
+                )
+            )
+
+        total_messages = len(prepared_rows)
+
+        def _do(conn):
+            now_ts = time.time()
+            row_ids: List[int] = []
+            for idx, row in enumerate(prepared_rows):
+                cursor = conn.execute(
+                    """INSERT INTO messages (session_id, role, content, tool_call_id,
+                       tool_calls, tool_name, timestamp, token_count, finish_reason,
+                       reasoning, reasoning_content, reasoning_details, codex_reasoning_items,
+                       codex_message_items, platform_message_id, observed)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        session_id,
+                        row[0],
+                        row[1],
+                        row[2],
+                        row[3],
+                        row[4],
+                        now_ts + idx * 1e-6,
+                        row[5],
+                        row[6],
+                        row[7],
+                        row[8],
+                        row[9],
+                        row[10],
+                        row[11],
+                        row[12],
+                        row[13],
+                    ),
+                )
+                row_ids.append(cursor.lastrowid)
+
+            if total_tool_calls > 0:
+                conn.execute(
+                    """UPDATE sessions SET message_count = message_count + ?,
+                       tool_call_count = tool_call_count + ? WHERE id = ?""",
+                    (total_messages, total_tool_calls, session_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE sessions SET message_count = message_count + ? WHERE id = ?",
+                    (total_messages, session_id),
+                )
+            return row_ids
 
         return self._execute_write(_do)
 
