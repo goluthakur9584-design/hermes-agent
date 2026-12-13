@@ -1972,6 +1972,63 @@ class SessionDB:
             current = row["id"]
         return current
 
+    _SESSION_LIST_SCALAR_COLUMNS = (
+        "id",
+        "source",
+        "user_id",
+        "model",
+        "parent_session_id",
+        "started_at",
+        "ended_at",
+        "end_reason",
+        "message_count",
+        "tool_call_count",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "reasoning_tokens",
+        "cwd",
+        "billing_provider",
+        "billing_base_url",
+        "billing_mode",
+        "estimated_cost_usd",
+        "actual_cost_usd",
+        "cost_status",
+        "cost_source",
+        "pricing_version",
+        "title",
+        "api_call_count",
+        "handoff_state",
+        "handoff_platform",
+        "handoff_error",
+        "rewind_count",
+        "archived",
+    )
+    _SESSION_LIST_BLOB_COLUMNS = (
+        "model_config",
+        "system_prompt",
+    )
+
+    @classmethod
+    def _session_rich_select_sql(cls, include_blobs: bool = False) -> str:
+        """Build the explicit SELECT projection for rich session list queries.
+
+        Omits large ``system_prompt`` and ``model_config`` TEXT blobs by default
+        and exposes lightweight boolean presence flags instead.
+        """
+        cols = list(cls._SESSION_LIST_SCALAR_COLUMNS)
+        if include_blobs:
+            cols.extend(cls._SESSION_LIST_BLOB_COLUMNS)
+        parts = [f"s.{col}" for col in cols]
+        parts.append(
+            "(s.system_prompt IS NOT NULL AND s.system_prompt != '') AS has_system_prompt"
+        )
+        parts.append(
+            "(s.model_config IS NOT NULL AND s.model_config != '') AS has_model_config"
+        )
+        return ",\n                    ".join(parts)
+
     def list_sessions_rich(
         self,
         source: str = None,
@@ -1985,6 +2042,7 @@ class SessionDB:
         include_archived: bool = False,
         archived_only: bool = False,
         id_query: str = None,
+        include_blobs: bool = False,
     ) -> List[Dict[str, Any]]:
         """List sessions with preview (first user message) and last active timestamp.
 
@@ -2059,6 +2117,7 @@ class SessionDB:
         # id both resolve to the same projected conversation. Only used in the
         # order_by_last_active path (which builds the chain CTE); other callers
         # pass id_query=None.
+        select_cols = self._session_rich_select_sql(include_blobs=include_blobs)
         id_needle = (id_query or "").strip().lower()
         if order_by_last_active:
             # Compute effective_last_active by walking each surfaced session's
@@ -2115,7 +2174,7 @@ class SessionDB:
                     FROM chain
                     GROUP BY root_id
                 )
-                SELECT s.*,
+                SELECT {select_cols},
                     COALESCE(
                         (SELECT SUBSTR(REPLACE(REPLACE(m.content, X'0A', ' '), X'0D', ' '), 1, 63)
                          FROM messages m
@@ -2139,7 +2198,7 @@ class SessionDB:
             params = params + params + id_params + [limit, offset]
         else:
             query = f"""
-                SELECT s.*,
+                SELECT {select_cols},
                     COALESCE(
                         (SELECT SUBSTR(REPLACE(REPLACE(m.content, X'0A', ' '), X'0D', ' '), 1, 63)
                          FROM messages m
@@ -2163,6 +2222,8 @@ class SessionDB:
         sessions = []
         for row in rows:
             s = dict(row)
+            s["has_system_prompt"] = bool(s.get("has_system_prompt"))
+            s["has_model_config"] = bool(s.get("has_model_config"))
             # Build the preview from the raw substring
             raw = s.pop("_preview_raw", "").strip()
             if raw:
@@ -2182,6 +2243,13 @@ class SessionDB:
         # chronological ordering by original conversation start.
         if project_compression_tips and not include_children:
             projected = []
+            tip_merge_keys = [
+                "id", "ended_at", "end_reason", "message_count",
+                "tool_call_count", "title", "last_active", "preview",
+                "model", "cwd", "has_system_prompt",
+            ]
+            if include_blobs:
+                tip_merge_keys.append("system_prompt")
             for s in sessions:
                 if s.get("end_reason") != "compression":
                     projected.append(s)
@@ -2190,18 +2258,14 @@ class SessionDB:
                 if tip_id == s["id"]:
                     projected.append(s)
                     continue
-                tip_row = self._get_session_rich_row(tip_id)
+                tip_row = self._get_session_rich_row(tip_id, include_blobs=include_blobs)
                 if not tip_row:
                     projected.append(s)
                     continue
                 # Preserve the root's started_at for stable sort order, but
                 # surface the tip's identity and activity data.
                 merged = dict(s)
-                for key in (
-                    "id", "ended_at", "end_reason", "message_count",
-                    "tool_call_count", "title", "last_active", "preview",
-                    "model", "system_prompt", "cwd",
-                ):
+                for key in tip_merge_keys:
                     if key in tip_row:
                         merged[key] = tip_row[key]
                 merged["_lineage_root_id"] = s["id"]
@@ -2276,13 +2340,18 @@ class SessionDB:
             runs.append(s)
         return runs
 
-    def _get_session_rich_row(self, session_id: str) -> Optional[Dict[str, Any]]:
+    def _get_session_rich_row(
+        self,
+        session_id: str,
+        include_blobs: bool = False,
+    ) -> Optional[Dict[str, Any]]:
         """Fetch a single session with the same enriched columns as
         ``list_sessions_rich`` (preview + last_active). Returns None if the
         session doesn't exist.
         """
-        query = """
-            SELECT s.*,
+        select_cols = self._session_rich_select_sql(include_blobs=include_blobs)
+        query = f"""
+            SELECT {select_cols},
                 COALESCE(
                     (SELECT SUBSTR(REPLACE(REPLACE(m.content, X'0A', ' '), X'0D', ' '), 1, 63)
                      FROM messages m
@@ -2303,6 +2372,8 @@ class SessionDB:
         if not row:
             return None
         s = dict(row)
+        s["has_system_prompt"] = bool(s.get("has_system_prompt"))
+        s["has_model_config"] = bool(s.get("has_model_config"))
         raw = s.pop("_preview_raw", "").strip()
         if raw:
             text = raw[:60]

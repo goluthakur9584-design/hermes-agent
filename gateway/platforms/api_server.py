@@ -1312,8 +1312,16 @@ class APIServerAdapter(BasePlatformAdapter):
         payload = {key: session.get(key) for key in safe_keys if key in session}
         # Avoid exposing full system prompts/model_config through the client API;
         # callers only need to know whether those snapshots exist.
-        payload["has_system_prompt"] = bool(session.get("system_prompt"))
-        payload["has_model_config"] = bool(session.get("model_config"))
+        payload["has_system_prompt"] = bool(
+            session["has_system_prompt"]
+            if "has_system_prompt" in session
+            else session.get("system_prompt")
+        )
+        payload["has_model_config"] = bool(
+            session["has_model_config"]
+            if "has_model_config" in session
+            else session.get("model_config")
+        )
         return payload
 
     @staticmethod

@@ -434,3 +434,47 @@ async def test_session_header_rejected_without_api_key(adapter, session_db):
         assert resp.status == 403
         data = await resp.json()
         assert "X-Hermes-Session-Key requires API key" in data["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_list_sessions_exposes_accurate_presence_flags_without_blobs(adapter, session_db):
+    """GET /api/sessions reads SQL presence flags from list_sessions_rich so
+    has_system_prompt / has_model_config stay accurate without returning blobs."""
+    session_db.create_session(
+        "sess-both",
+        "api_server",
+        system_prompt="You are Hermes." * 100,
+        model_config={"temperature": 0.2},
+    )
+    session_db.create_session("sess-none", "api_server")
+    session_db.create_session(
+        "sess-prompt-only",
+        "api_server",
+        system_prompt="Prompt only",
+    )
+
+    app = _create_session_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        list_resp = await cli.get("/api/sessions")
+        assert list_resp.status == 200
+        list_data = await list_resp.json()
+
+        detail_resp = await cli.get("/api/sessions/sess-both")
+        assert detail_resp.status == 200
+        detail_data = await detail_resp.json()
+
+    by_id = {item["id"]: item for item in list_data["data"]}
+    assert by_id["sess-both"]["has_system_prompt"] is True
+    assert by_id["sess-both"]["has_model_config"] is True
+    assert "system_prompt" not in by_id["sess-both"]
+    assert "model_config" not in by_id["sess-both"]
+
+    assert by_id["sess-none"]["has_system_prompt"] is False
+    assert by_id["sess-none"]["has_model_config"] is False
+
+    assert by_id["sess-prompt-only"]["has_system_prompt"] is True
+    assert by_id["sess-prompt-only"]["has_model_config"] is False
+
+    assert detail_data["session"]["has_system_prompt"] is True
+    assert detail_data["session"]["has_model_config"] is True
+

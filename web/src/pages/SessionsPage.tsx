@@ -561,6 +561,8 @@ function SessionRow({
 type SessionsView = "list" | "overview";
 
 const PAGE_SIZE = 20;
+const OVERVIEW_SESSIONS_LIMIT = 15;
+const OVERVIEW_POLL_INTERVAL_MS = 5000;
 
 function SessionsPagination({
   className,
@@ -625,6 +627,7 @@ export default function SessionsPage() {
   const logScrollRef = useRef<HTMLPreElement | null>(null);
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [overviewSessions, setOverviewSessions] = useState<SessionInfo[]>([]);
+  const overviewActivatedOnceRef = useRef(false);
   const [view, setView] = useState<SessionsView>("overview");
   // Count of empty (no-message, ended, non-archived) sessions across the
   // entire DB, populated by /api/sessions/empty/count. Used to:
@@ -732,21 +735,20 @@ export default function SessionsPage() {
     refreshEmptyCount();
   }, [loadSessions, page, refreshEmptyCount]);
 
-  useEffect(() => {
-    const loadOverview = () => {
-      api
-        .getStatus()
-        .then(setStatus)
-        .catch(() => {});
-      api
-        .getSessions(50)
-        .then((r) => setOverviewSessions(r.sessions))
-        .catch(() => {});
-    };
-    loadOverview();
-    const id = setInterval(loadOverview, 5000);
-    return () => clearInterval(id);
+  const loadOverview = useCallback(() => {
+    api
+      .getStatus()
+      .then(setStatus)
+      .catch(() => {});
+    api
+      .getSessions(OVERVIEW_SESSIONS_LIMIT)
+      .then((r) => setOverviewSessions(r.sessions))
+      .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    loadOverview();
+  }, [loadOverview]);
 
   useEffect(() => {
     const el = logScrollRef.current;
@@ -1082,6 +1084,55 @@ export default function SessionsPage() {
   useEffect(() => {
     if (isSearching) setView("list");
   }, [isSearching]);
+
+  useEffect(() => {
+    if (showList) return;
+
+    let id: ReturnType<typeof setInterval> | null = null;
+
+    const startPolling = () => {
+      if (id !== null) return;
+      id = setInterval(() => {
+        if (document.visibilityState === "visible") {
+          loadOverview();
+        }
+      }, OVERVIEW_POLL_INTERVAL_MS);
+    };
+
+    const stopPolling = () => {
+      if (id !== null) {
+        clearInterval(id);
+        id = null;
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        loadOverview();
+        startPolling();
+      } else {
+        stopPolling();
+      }
+    };
+
+    if (overviewActivatedOnceRef.current) {
+      if (document.visibilityState === "visible") {
+        loadOverview();
+      }
+    } else {
+      overviewActivatedOnceRef.current = true;
+    }
+
+    if (document.visibilityState === "visible") {
+      startPolling();
+    }
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      stopPolling();
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [showList, loadOverview]);
 
   const alerts: { message: string; detail?: string }[] = [];
   if (status) {

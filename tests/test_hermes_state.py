@@ -3076,6 +3076,129 @@ class TestCompressionChainProjection:
         assert row["end_reason"] == "compression"
 
 
+class TestListSessionsRichProjection:
+    """Regression tests for scalar projection and optional blob inclusion."""
+
+    @pytest.mark.parametrize("order_by_last_active", [False, True])
+    def test_omits_blobs_by_default_and_exposes_presence_flags(
+        self, db, order_by_last_active
+    ):
+        db.create_session(
+            "with-blobs",
+            "cli",
+            model="gpt-5",
+            system_prompt="You are a very long system prompt." * 50,
+            model_config={"temperature": 0.2, "tools": ["a", "b"]},
+            cwd="/tmp/workspace",
+        )
+        db.create_session("without-blobs", "cli", model="gpt-5")
+        db.create_session("empty-prompt", "cli", model="gpt-5", system_prompt="")
+        # Delegate child must still be filtered inside SQLite via model_config
+        # without returning model_config to Python.
+        db.create_session(
+            "delegate-child",
+            "cli",
+            parent_session_id="with-blobs",
+            model_config={"_delegate_from": "with-blobs"},
+        )
+        # Branch child must still be surfaced via _branched_from in SQLite.
+        db.create_session(
+            "branch-child",
+            "cli",
+            parent_session_id="with-blobs",
+            model_config={"_branched_from": "with-blobs"},
+        )
+
+        rows = db.list_sessions_rich(
+            limit=20, order_by_last_active=order_by_last_active
+        )
+        by_id = {r["id"]: r for r in rows}
+
+        assert "delegate-child" not in by_id
+        assert "branch-child" in by_id
+
+        for row in rows:
+            assert "system_prompt" not in row
+            assert "model_config" not in row
+
+        assert by_id["with-blobs"]["has_system_prompt"] is True
+        assert by_id["with-blobs"]["has_model_config"] is True
+        assert by_id["with-blobs"]["cwd"] == "/tmp/workspace"
+
+        assert by_id["without-blobs"]["has_system_prompt"] is False
+        assert by_id["without-blobs"]["has_model_config"] is False
+
+        assert by_id["empty-prompt"]["has_system_prompt"] is False
+        assert by_id["empty-prompt"]["has_model_config"] is False
+
+        assert by_id["branch-child"]["has_system_prompt"] is False
+        assert by_id["branch-child"]["has_model_config"] is True
+
+        single = db._get_session_rich_row("with-blobs")
+        assert single is not None
+        assert "system_prompt" not in single
+        assert "model_config" not in single
+        assert single["has_system_prompt"] is True
+        assert single["has_model_config"] is True
+
+    def test_include_blobs_true_returns_raw_blobs(self, db):
+        import json
+
+        prompt = "Full system prompt text"
+        cfg = {"temperature": 0.5}
+        db.create_session(
+            "blob-opt-in",
+            "cli",
+            system_prompt=prompt,
+            model_config=cfg,
+        )
+
+        rows = db.list_sessions_rich(limit=10, include_blobs=True)
+        row = next(r for r in rows if r["id"] == "blob-opt-in")
+        assert row["system_prompt"] == prompt
+        assert json.loads(row["model_config"]) == cfg
+        assert row["has_system_prompt"] is True
+        assert row["has_model_config"] is True
+
+        single = db._get_session_rich_row("blob-opt-in", include_blobs=True)
+        assert single is not None
+        assert single["system_prompt"] == prompt
+        assert json.loads(single["model_config"]) == cfg
+
+    def test_compression_tip_projection_respects_include_blobs(self, db):
+        t0 = 1_700_000_000.0
+        db.create_session("comp-root", "cli", system_prompt=None)
+        db._conn.execute(
+            "UPDATE sessions SET started_at=?, ended_at=?, end_reason=? WHERE id=?",
+            (t0, t0 + 10, "compression", "comp-root"),
+        )
+        db.create_session(
+            "comp-tip",
+            "cli",
+            parent_session_id="comp-root",
+            system_prompt="Tip system prompt",
+        )
+        db._conn.execute(
+            "UPDATE sessions SET started_at=? WHERE id=?",
+            (t0 + 11, "comp-tip"),
+        )
+        db._conn.commit()
+
+        default_rows = db.list_sessions_rich(source="cli", limit=10)
+        default_row = next(r for r in default_rows if r["id"] == "comp-tip")
+        assert default_row["_lineage_root_id"] == "comp-root"
+        assert "system_prompt" not in default_row
+        assert "model_config" not in default_row
+        assert default_row["has_system_prompt"] is True
+
+        blob_rows = db.list_sessions_rich(
+            source="cli", limit=10, include_blobs=True
+        )
+        blob_row = next(r for r in blob_rows if r["id"] == "comp-tip")
+        assert blob_row["system_prompt"] == "Tip system prompt"
+        assert blob_row["has_system_prompt"] is True
+
+
 # =========================================================================
 # Session source exclusion (--source flag for third-party isolation)
 # =========================================================================
