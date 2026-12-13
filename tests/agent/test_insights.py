@@ -730,3 +730,126 @@ class TestEdgeCases:
         # Depending on timing, might catch the session if created <1s ago
         # Just verify it doesn't crash
         assert "empty" in report
+
+
+class TestSkillBreakdown:
+    def test_get_skill_breakdown_empty_db(self, db):
+        engine = InsightsEngine(db)
+        expected = {
+            "summary": {
+                "total_skill_loads": 0,
+                "total_skill_edits": 0,
+                "total_skill_actions": 0,
+                "distinct_skills_used": 0,
+            },
+            "top_skills": [],
+        }
+        assert engine.get_skill_breakdown(days=30) == expected
+        assert engine.get_skill_breakdown(days=30) == engine.generate(days=30)["skills"]
+
+    def test_get_skill_breakdown_matches_generate_populated(self, populated_db):
+        engine = InsightsEngine(populated_db)
+        for kwargs in (
+            {"days": 30},
+            {"days": 3},
+            {"days": 30, "source": "cli"},
+            {"days": 30, "source": "telegram"},
+            {"days": 30, "source": "slack"},
+        ):
+            assert engine.get_skill_breakdown(**kwargs) == engine.generate(**kwargs)["skills"]
+
+    def test_get_skill_breakdown_handles_non_skill_and_malformed_rows(self, db):
+        db.create_session(session_id="s1", source="cli", model="test-model")
+        # Non-skill tool call
+        db.append_message(
+            "s1",
+            role="assistant",
+            content="Running search",
+            tool_calls=[{"function": {"name": "search_files", "arguments": '{"query":"foo"}'}}],
+        )
+        # False-positive SQL LIKE match: non-skill tool mentioning skill_view in args
+        db.append_message(
+            "s1",
+            role="assistant",
+            content="Grepping for skill_view",
+            tool_calls=[{"function": {"name": "terminal", "arguments": '{"command":"grep skill_view"}'}}],
+        )
+        # Malformed arguments, non-dict arguments, whitespace-only skill name
+        db.append_message(
+            "s1",
+            role="assistant",
+            content="Invalid skill payloads",
+            tool_calls=[
+                {"function": {"name": "skill_view", "arguments": "{not-valid-json"}},
+                {"function": {"name": "skill_view", "arguments": "[]"}},
+                {"function": {"name": "skill_manage", "arguments": '{"name":"   "}'}},
+                {"function": {"name": "skill_view", "arguments": '{"name":"valid-skill"}'}},
+            ],
+        )
+        # Malformed tool_calls JSON string that still matches LIKE '%skill_view%'
+        db._conn.execute(
+            "INSERT INTO messages (session_id, role, content, tool_calls, timestamp) VALUES (?, ?, ?, ?, ?)",
+            ("s1", "assistant", "corrupt", "[broken skill_view json", time.time()),
+        )
+        db._conn.commit()
+
+        engine = InsightsEngine(db)
+        breakdown = engine.get_skill_breakdown(days=30)
+        assert breakdown == engine.generate(days=30)["skills"]
+        assert breakdown["summary"] == {
+            "total_skill_loads": 1,
+            "total_skill_edits": 0,
+            "total_skill_actions": 1,
+            "distinct_skills_used": 1,
+        }
+        assert len(breakdown["top_skills"]) == 1
+        assert breakdown["top_skills"][0]["skill"] == "valid-skill"
+
+    def test_sql_prefilter_skips_non_skill_rows(self, db, monkeypatch):
+        import json as _json
+        import agent.insights as insights_mod
+
+        db.create_session(session_id="s1", source="cli", model="test-model")
+        for i in range(20):
+            db.append_message(
+                "s1",
+                role="assistant",
+                content=f"Step {i}",
+                tool_calls=[{"function": {"name": "terminal", "arguments": f'{{"cmd":"echo {i}"}}'}}],
+            )
+        db.append_message(
+            "s1",
+            role="assistant",
+            content="Load skill",
+            tool_calls=[{"function": {"name": "skill_view", "arguments": '{"name":"skill-a"}'}}],
+        )
+        db.append_message(
+            "s1",
+            role="assistant",
+            content="Edit skill",
+            tool_calls=[{"function": {"name": "skill_manage", "arguments": '{"name":"skill-b"}'}}],
+        )
+        db._conn.commit()
+
+        real_loads = _json.loads
+        load_calls = 0
+
+        def counting_loads(*args, **kwargs):
+            nonlocal load_calls
+            load_calls += 1
+            return real_loads(*args, **kwargs)
+
+        monkeypatch.setattr(insights_mod.json, "loads", counting_loads)
+        engine = InsightsEngine(db)
+
+        # Without source filter: only 2 skill rows fetched (2 outer + 2 argument parses = 4)
+        res_all = engine.get_skill_breakdown(days=30)
+        assert res_all["summary"]["total_skill_actions"] == 2
+        assert load_calls == 4
+
+        # With source filter: also only 2 skill rows fetched (4 json.loads calls)
+        load_calls = 0
+        res_cli = engine.get_skill_breakdown(days=30, source="cli")
+        assert res_cli["summary"]["total_skill_actions"] == 2
+        assert load_calls == 4
+

@@ -3247,6 +3247,50 @@ class TestNewEndpoints:
         assert top_skill["total_count"] == 1
         assert top_skill["last_used_at"] is not None
 
+    def test_analytics_usage_does_not_call_insights_generate(self):
+        from unittest.mock import patch
+        from hermes_state import SessionDB
+
+        db = SessionDB()
+        try:
+            db.create_session(
+                session_id="skills-no-generate-test",
+                source="cli",
+                model="anthropic/claude-sonnet-4",
+            )
+            db.append_message(
+                "skills-no-generate-test",
+                role="assistant",
+                content="Loading a skill.",
+                tool_calls=[
+                    {
+                        "function": {
+                            "name": "skill_view",
+                            "arguments": '{"name":"github-pr-workflow"}',
+                        }
+                    }
+                ],
+            )
+        finally:
+            db.close()
+
+        with patch(
+            "agent.insights.InsightsEngine.generate",
+            side_effect=AssertionError("get_usage_analytics must not call InsightsEngine.generate"),
+        ):
+            resp = self.client.get("/api/analytics/usage?days=7")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["skills"]["summary"] == {
+            "total_skill_loads": 1,
+            "total_skill_edits": 0,
+            "total_skill_actions": 1,
+            "distinct_skills_used": 1,
+        }
+        assert len(data["skills"]["top_skills"]) == 1
+        assert data["skills"]["top_skills"][0]["skill"] == "github-pr-workflow"
+
     def test_session_token_endpoint_removed(self):
         """GET /api/auth/session-token no longer exists."""
         resp = self.client.get("/api/auth/session-token")
