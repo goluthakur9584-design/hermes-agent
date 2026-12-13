@@ -118,6 +118,178 @@ class TestEstimateMessagesTokensRough:
         result = estimate_messages_tokens_rough([msg])
         assert result < 5000
 
+    def test_single_pass_matches_tokens_and_raw_chars_across_message_types(self):
+        """Single-pass helper matches exact token and raw char outputs."""
+        from agent.model_metadata import (
+            _count_image_tokens,
+            _estimate_message_chars,
+            estimate_messages_tokens_and_chars_rough,
+        )
+
+        messages = [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Plain text message"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "1", "function": {"name": "terminal", "arguments": "{}"}}],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "list without images"}],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 10000}},
+                    {"type": "input_image", "image_url": "data:image/jpeg;base64," + "B" * 5000},
+                ],
+            },
+            {
+                "role": "user",
+                "content": "anthropic stashed",
+                "_anthropic_content_blocks": [
+                    {"type": "text", "text": "hi"},
+                    {"type": "image", "source": {"data": "C" * 8000}},
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "t1",
+                "content": {
+                    "_multimodal": True,
+                    "text_summary": "screenshot captured",
+                    "content": [
+                        {"type": "text", "text": "ok"},
+                        {"type": "image", "source": {"data": "D" * 8000}},
+                    ],
+                },
+            },
+            "non-dict fallback message",
+        ]
+
+        tokens_only, chars_none = estimate_messages_tokens_and_chars_rough(
+            messages, include_raw_chars=False
+        )
+        tokens_both, chars_both = estimate_messages_tokens_and_chars_rough(
+            messages, include_raw_chars=True
+        )
+
+        expected_stripped = sum(_estimate_message_chars(m) for m in messages)
+        expected_images = sum(_count_image_tokens(m, 1500) for m in messages)
+        expected_tokens = ((expected_stripped + 3) // 4) + expected_images
+        expected_raw_chars = sum(len(str(m)) for m in messages)
+
+        assert chars_none is None
+        assert tokens_only == expected_tokens
+        assert tokens_both == expected_tokens
+        assert chars_both == expected_raw_chars
+        assert estimate_messages_tokens_rough(messages) == expected_tokens
+
+    def test_plain_messages_skip_shadow_dict_and_serialize_once(self):
+        """Plain messages must not allocate a shadow dict or call str(msg) twice."""
+        from agent.model_metadata import (
+            _estimate_message_chars,
+            estimate_messages_tokens_and_chars_rough,
+        )
+
+        class TrackingMessage(dict):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.str_calls = 0
+                self.items_calls = 0
+
+            def __str__(self):
+                self.str_calls += 1
+                return super().__str__()
+
+            def items(self):
+                self.items_calls += 1
+                return super().items()
+
+        plain = TrackingMessage(role="user", content="hello world")
+        assert _estimate_message_chars(plain) == len(dict.__str__(plain))
+        assert plain.items_calls == 0
+        assert plain.str_calls == 1
+
+        plain2 = TrackingMessage(role="assistant", content="response text")
+        tokens, raw_chars = estimate_messages_tokens_and_chars_rough(
+            [plain2], include_raw_chars=True
+        )
+        assert plain2.items_calls == 0
+        assert plain2.str_calls == 1
+        assert raw_chars == len(dict.__str__(plain2))
+        assert tokens == (raw_chars + 3) // 4
+
+
+class TestEstimateToolsTokensRoughCaching:
+    def test_empty_and_none_tools_return_zero(self):
+        from agent.model_metadata import estimate_tools_tokens_rough
+
+        assert estimate_tools_tokens_rough(None) == 0
+        assert estimate_tools_tokens_rough([]) == 0
+
+    def test_repeated_calls_reuse_cached_tool_tokens_and_invalidate_on_change(self):
+        from agent.model_metadata import (
+            _TOOLS_TOKENS_CACHE,
+            estimate_request_tokens_rough,
+            estimate_tools_tokens_rough,
+        )
+
+        class TrackingToolDict(dict):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.repr_calls = 0
+
+            def __repr__(self):
+                self.repr_calls += 1
+                return super().__repr__()
+
+        _TOOLS_TOKENS_CACHE.clear()
+        tool_a = TrackingToolDict(
+            type="function",
+            function={
+                "name": "tool_a",
+                "description": "Short description",
+                "parameters": {"type": "object", "properties": {"x": {"type": "string"}}},
+            },
+        )
+        tools = [tool_a]
+        msgs = [{"role": "user", "content": "hi"}]
+
+        first = estimate_request_tokens_rough(msgs, tools=tools)
+        second = estimate_request_tokens_rough(msgs, tools=tools)
+        third = estimate_tools_tokens_rough(tools)
+
+        expected_tool_tokens = (len(str(list(tools))) + 3) // 4
+        # Reset repr_calls check: first call serialized once; second & third hit cache
+        # (str(list(tools)) above added 1 more repr call, so total == 2).
+        assert first == second
+        assert third == expected_tool_tokens
+        assert tool_a.repr_calls == 2
+
+        # Mutation 1: append a new tool -> cache invalidates
+        tool_b = {
+            "type": "function",
+            "function": {"name": "tool_b", "description": "B" * 400, "parameters": {}},
+        }
+        tools.append(tool_b)
+        after_append = estimate_tools_tokens_rough(tools)
+        assert after_append > third
+        assert after_append == (len(str(tools)) + 3) // 4
+
+        # Mutation 2: mutate description in-place -> cache invalidates
+        tool_a["function"]["description"] = "X" * 2000
+        after_desc = estimate_tools_tokens_rough(tools)
+        assert after_desc > after_append
+        assert after_desc == (len(str(tools)) + 3) // 4
+
+        # Mutation 3: pop tool -> cache invalidates
+        tools.pop()
+        after_pop = estimate_tools_tokens_rough(tools)
+        assert after_pop == (len(str(tools)) + 3) // 4
+
 
 # =========================================================================
 # Default context lengths

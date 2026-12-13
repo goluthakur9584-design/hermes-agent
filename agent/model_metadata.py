@@ -1906,6 +1906,114 @@ def estimate_tokens_rough(text: str) -> int:
     return (len(text) + 3) // 4
 
 
+_IMAGE_TOKEN_COST = 1500
+_IMAGE_PART_TYPES = frozenset({"image", "image_url", "input_image"})
+_MULTIMODAL_IMAGE_PART_TYPES = frozenset({"image", "image_url"})
+_TOOLS_TOKENS_CACHE: Dict[Tuple[Any, ...], int] = {}
+_TOOLS_TOKENS_CACHE_MAX_ENTRIES = 32
+
+
+def _estimate_message_metrics(
+    msg: Dict[str, Any],
+    *,
+    include_raw_chars: bool = False,
+) -> Tuple[int, int, int]:
+    """Return ``(stripped_chars, image_count, raw_chars)`` for one message.
+
+    Plain dict messages (no ``_anthropic_content_blocks``, no ``_multimodal``
+    dict content, and no image parts in list content) take a fast path that
+    avoids allocating a shadow dict and reuses a single ``len(str(msg))`` for
+    both ``stripped_chars`` and ``raw_chars``.
+    """
+    if not isinstance(msg, dict):
+        msg_chars = len(str(msg))
+        return msg_chars, 0, (msg_chars if include_raw_chars else 0)
+
+    has_stashed = "_anthropic_content_blocks" in msg
+    content = msg.get("content")
+    image_count = 0
+    has_list_images = False
+    is_multimodal_dict = False
+
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in _IMAGE_PART_TYPES:
+                image_count += 1
+                has_list_images = True
+    elif isinstance(content, dict) and content.get("_multimodal"):
+        is_multimodal_dict = True
+        inner = content.get("content")
+        if isinstance(inner, list):
+            for part in inner:
+                if (
+                    isinstance(part, dict)
+                    and part.get("type") in _MULTIMODAL_IMAGE_PART_TYPES
+                ):
+                    image_count += 1
+
+    if has_stashed:
+        stashed = msg["_anthropic_content_blocks"]
+        if isinstance(stashed, list):
+            for part in stashed:
+                if isinstance(part, dict) and part.get("type") == "image":
+                    image_count += 1
+
+    if not (has_stashed or has_list_images or is_multimodal_dict):
+        msg_chars = len(str(msg))
+        return msg_chars, 0, (msg_chars if include_raw_chars else 0)
+
+    shadow: Dict[str, Any] = {}
+    for k, v in msg.items():
+        if k == "_anthropic_content_blocks":
+            continue
+        if k == "content":
+            if has_list_images and isinstance(v, list):
+                cleaned = []
+                for part in v:
+                    if isinstance(part, dict) and part.get("type") in _IMAGE_PART_TYPES:
+                        cleaned.append({"type": part.get("type"), "image": "[stripped]"})
+                    else:
+                        cleaned.append(part)
+                shadow[k] = cleaned
+            elif is_multimodal_dict and isinstance(v, dict):
+                shadow[k] = v.get("text_summary", "")
+            else:
+                shadow[k] = v
+        else:
+            shadow[k] = v
+
+    stripped_chars = len(str(shadow))
+    raw_chars = len(str(msg)) if include_raw_chars else 0
+    return stripped_chars, image_count, raw_chars
+
+
+def estimate_messages_tokens_and_chars_rough(
+    messages: List[Dict[str, Any]],
+    *,
+    include_raw_chars: bool = False,
+) -> Tuple[int, Optional[int]]:
+    """Single-pass rough token estimate and optional raw char count.
+
+    Image parts (base64 PNG/JPEG) are counted as a flat ~1500 tokens per
+    image — the Anthropic pricing model — instead of counting raw base64
+    character length. When ``include_raw_chars=True``, also returns
+    ``sum(len(str(msg)) for msg in messages)`` in the same pass, reusing
+    ``len(str(msg))`` for plain messages.
+    """
+    stripped_chars = 0
+    image_count = 0
+    raw_chars = 0
+    for msg in messages:
+        s_chars, imgs, r_chars = _estimate_message_metrics(
+            msg, include_raw_chars=include_raw_chars
+        )
+        stripped_chars += s_chars
+        image_count += imgs
+        raw_chars += r_chars
+    approx_tokens = ((stripped_chars + 3) // 4) + (image_count * _IMAGE_TOKEN_COST)
+    return approx_tokens, (raw_chars if include_raw_chars else None)
+
+
 def estimate_messages_tokens_rough(messages: List[Dict[str, Any]]) -> int:
     """Rough token estimate for a message list (pre-flight only).
 
@@ -1914,13 +2022,10 @@ def estimate_messages_tokens_rough(messages: List[Dict[str, Any]]) -> int:
     character length. Without this, a single ~1MB screenshot would be
     estimated at ~250K tokens and trigger premature context compression.
     """
-    _IMAGE_TOKEN_COST = 1500
-    total_chars = 0
-    image_tokens = 0
-    for msg in messages:
-        total_chars += _estimate_message_chars(msg)
-        image_tokens += _count_image_tokens(msg, _IMAGE_TOKEN_COST)
-    return ((total_chars + 3) // 4) + image_tokens
+    approx_tokens, _ = estimate_messages_tokens_and_chars_rough(
+        messages, include_raw_chars=False
+    )
+    return approx_tokens
 
 
 def _count_image_tokens(msg: Dict[str, Any], cost_per_image: int) -> int:
@@ -1932,7 +2037,7 @@ def _count_image_tokens(msg: Dict[str, Any], cost_per_image: int) -> int:
             if not isinstance(part, dict):
                 continue
             ptype = part.get("type")
-            if ptype in {"image", "image_url", "input_image"}:
+            if ptype in _IMAGE_PART_TYPES:
                 count += 1
     stashed = msg.get("_anthropic_content_blocks") if isinstance(msg, dict) else None
     if isinstance(stashed, list):
@@ -1944,7 +2049,7 @@ def _count_image_tokens(msg: Dict[str, Any], cost_per_image: int) -> int:
         inner = content.get("content")
         if isinstance(inner, list):
             for part in inner:
-                if isinstance(part, dict) and part.get("type") in {"image", "image_url"}:
+                if isinstance(part, dict) and part.get("type") in _MULTIMODAL_IMAGE_PART_TYPES:
                     count += 1
     return count * cost_per_image
 
@@ -1955,31 +2060,69 @@ def _estimate_message_chars(msg: Dict[str, Any]) -> int:
     Base64 images are counted via `_count_image_tokens` instead; including
     their raw chars here would massively overestimate token usage.
     """
-    if not isinstance(msg, dict):
-        return len(str(msg))
-    shadow: Dict[str, Any] = {}
-    for k, v in msg.items():
-        if k == "_anthropic_content_blocks":
-            continue
-        if k == "content":
-            if isinstance(v, list):
-                cleaned = []
-                for part in v:
-                    if isinstance(part, dict):
-                        if part.get("type") in {"image", "image_url", "input_image"}:
-                            cleaned.append({"type": part.get("type"), "image": "[stripped]"})
-                        else:
-                            cleaned.append(part)
-                    else:
-                        cleaned.append(part)
-                shadow[k] = cleaned
-            elif isinstance(v, dict) and v.get("_multimodal"):
-                shadow[k] = v.get("text_summary", "")
+    stripped_chars, _, _ = _estimate_message_metrics(msg, include_raw_chars=False)
+    return stripped_chars
+
+
+def _tool_list_signature(tools: List[Dict[str, Any]]) -> Tuple[Any, ...]:
+    """Build a lightweight cache key for static tool schemas without str(tools)."""
+    parts = []
+    for tool in tools:
+        if isinstance(tool, dict):
+            fn = tool.get("function")
+            if isinstance(fn, dict):
+                desc = fn.get("description")
+                params = fn.get("parameters")
+                props = params.get("properties") if isinstance(params, dict) else None
+                parts.append(
+                    (
+                        id(tool),
+                        len(tool),
+                        tool.get("type"),
+                        id(fn),
+                        len(fn),
+                        fn.get("name"),
+                        len(desc) if isinstance(desc, str) else None,
+                        id(params),
+                        len(params) if isinstance(params, dict) else None,
+                        len(props) if isinstance(props, dict) else None,
+                    )
+                )
             else:
-                shadow[k] = v
+                desc = tool.get("description")
+                schema = tool.get("input_schema")
+                parts.append(
+                    (
+                        id(tool),
+                        len(tool),
+                        tool.get("type"),
+                        tool.get("name"),
+                        len(desc) if isinstance(desc, str) else None,
+                        id(schema),
+                        len(schema) if isinstance(schema, dict) else None,
+                    )
+                )
         else:
-            shadow[k] = v
-    return len(str(shadow))
+            parts.append((id(tool), type(tool)))
+    return (type(tools), len(tools), tuple(parts))
+
+
+def estimate_tools_tokens_rough(tools: Optional[List[Dict[str, Any]]]) -> int:
+    """Rough token estimate for tool schemas with lightweight signature caching."""
+    if not tools:
+        return 0
+    key = _tool_list_signature(tools)
+    cached = _TOOLS_TOKENS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    tokens = (len(str(tools)) + 3) // 4
+    if len(_TOOLS_TOKENS_CACHE) >= _TOOLS_TOKENS_CACHE_MAX_ENTRIES:
+        try:
+            _TOOLS_TOKENS_CACHE.pop(next(iter(_TOOLS_TOKENS_CACHE)), None)
+        except (StopIteration, RuntimeError):
+            pass
+    _TOOLS_TOKENS_CACHE[key] = tokens
+    return tokens
 
 
 def estimate_request_tokens_rough(
@@ -2002,5 +2145,5 @@ def estimate_request_tokens_rough(
     if messages:
         total += estimate_messages_tokens_rough(messages)
     if tools:
-        total += (len(str(tools)) + 3) // 4
+        total += estimate_tools_tokens_rough(tools)
     return total
