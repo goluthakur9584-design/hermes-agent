@@ -544,3 +544,276 @@ class TestEscapeNormalizedNewString:
         assert count == 1
         assert "return 2" in new
 
+
+def _reference_strategy_context_aware(content: str, pattern: str):
+    """Unoptimized reference implementation of _strategy_context_aware."""
+    from difflib import SequenceMatcher
+    from tools.fuzzy_match import _calculate_line_positions
+
+    pattern_lines = pattern.split("\n")
+    content_lines = content.split("\n")
+    if not pattern_lines:
+        return []
+
+    matches = []
+    pattern_line_count = len(pattern_lines)
+    for i in range(len(content_lines) - pattern_line_count + 1):
+        block_lines = content_lines[i:i + pattern_line_count]
+        high_similarity_count = 0
+        for p_line, c_line in zip(pattern_lines, block_lines):
+            sim = SequenceMatcher(None, p_line.strip(), c_line.strip()).ratio()
+            if sim >= 0.80:
+                high_similarity_count += 1
+        if high_similarity_count >= len(pattern_lines) * 0.5:
+            start_pos, end_pos = _calculate_line_positions(
+                content_lines, i, i + pattern_line_count, len(content)
+            )
+            matches.append((start_pos, end_pos))
+    return matches
+
+
+class TestContextAwareStrategy:
+    """Differential correctness and performance regression tests for _strategy_context_aware."""
+
+    def test_differential_exact_slight_mismatch_miss_blank_and_multimatch(self):
+        """Optimized _strategy_context_aware must return identical (start, end)
+        spans to the reference implementation across diverse inputs."""
+        from tools.fuzzy_match import _strategy_context_aware
+
+        cases = [
+            # Exact hit (no trailing newline)
+            (
+                "alpha = 1\nbeta = 2\ngamma = 3\ndelta = 4",
+                "beta = 2\ngamma = 3",
+            ),
+            # Exact hit with trailing newline
+            (
+                "alpha = 1\nbeta = 2\ngamma = 3\n",
+                "beta = 2\ngamma = 3\n",
+            ),
+            # Slight mismatch (falls back to context_aware when anchors differ)
+            (
+                "def compute_total(items):\n"
+                "    subtotal = sum(i.price for i in items)\n"
+                "    discount = subtotal * 0.10\n"
+                "    tax = (subtotal - discount) * 0.08\n"
+                "    return round(subtotal - discount + tax, 2)\n",
+                "def calculate_total(items):\n"
+                "    subtotal = sum(i.price for i in items)\n"
+                "    discount = subtotal * 0.15\n"
+                "    tax = (subtotal - discount) * 0.08\n"
+                "    return round(subtotal - discount + tax, 4)",
+            ),
+            # Borderline 0.80 similarity (2/3 length ratio: 2*2/(2+3) == 0.80)
+            (
+                "ab\nabc\nabcd\nabcde\n",
+                "abc\nab",
+            ),
+            # Total miss
+            (
+                "def foo():\n    return 1\n\ndef bar():\n    return 2\n",
+                "class UnrelatedWidget:\n    def render_canvas(self, ctx):\n        ctx.stroke()",
+            ),
+            # Blank and whitespace-only lines
+            (
+                "header\n   \n\n    value = 42\n\t\nfooter\n",
+                "\n   \nvalue = 42\n",
+            ),
+            # Multi-match file
+            (
+                "def handler_a():\n"
+                "    result = process_payload(data, retry=True)\n"
+                "    logger.info('done a')\n"
+                "    return result\n"
+                "\n"
+                "def handler_b():\n"
+                "    result = process_payload(data, retry=True)\n"
+                "    logger.info('done b')\n"
+                "    return result\n",
+                "def handler_x():\n"
+                "    result = process_payload(data, retry=True)\n"
+                "    logger.info('done x')\n"
+                "    return result",
+            ),
+            # Odd pattern line count (3 lines -> requires 2)
+            (
+                "line_one_value = 100\nline_two_value = 200\nline_three_value = 300\n",
+                "line_one_value = 100\ncompletely_different_middle\nline_three_value = 300",
+            ),
+            # Pattern longer than content
+            (
+                "short\nfile",
+                "one\ntwo\nthree\nfour",
+            ),
+            # Single-line pattern
+            (
+                "first line\nsecond line here\nthird line",
+                "second line her",
+            ),
+            # Long lines (>= 200 chars) where SequenceMatcher autojunk depends on (p, c) arg order
+            (
+                ("a" * 210 + "xyz_unique_marker_12345\n") + ("b" * 210 + "end\n"),
+                ("a" * 210 + "xyz_unique_marker_12346\n") + ("b" * 210 + "end"),
+            ),
+        ]
+
+        for idx, (content, pattern) in enumerate(cases):
+            expected = _reference_strategy_context_aware(content, pattern)
+            actual = _strategy_context_aware(content, pattern)
+            assert actual == expected, f"Mismatch on case {idx}: {actual!r} != {expected!r}"
+
+    def test_context_aware_multimatch_detection_via_fuzzy_find_and_replace(self):
+        """Multi-match detection with replace_all=False and replacement with replace_all=True."""
+        content = (
+            "def first_block():\n"
+            "    total_amount = compute_invoice_total(order, tax_rate=0.07)\n"
+            "    audit_log.record('first_block_completed')\n"
+            "    return total_amount\n"
+            "\n"
+            "def second_block():\n"
+            "    total_amount = compute_invoice_total(order, tax_rate=0.07)\n"
+            "    audit_log.record('second_block_completed')\n"
+            "    return total_amount\n"
+        )
+        # First and last lines differ slightly so block_anchor doesn't fire,
+        # forcing context_aware to find both blocks.
+        pattern = (
+            "def other_block():\n"
+            "    total_amount = compute_invoice_total(order, tax_rate=0.07)\n"
+            "    audit_log.record('other_block_completed')\n"
+            "    return total_amount_v2"
+        )
+
+        out, count, strategy, err = fuzzy_find_and_replace(
+            content, pattern, "# replaced", replace_all=False
+        )
+        assert count == 0
+        assert strategy is None
+        assert err is not None and "Found 2 matches" in err
+        assert out == content
+
+        out_all, count_all, strategy_all, err_all = fuzzy_find_and_replace(
+            content, pattern, "# replaced", replace_all=True
+        )
+        assert err_all is None
+        assert count_all == 2
+        assert strategy_all == "context_aware"
+        assert out_all.count("# replaced") == 2
+
+    def test_large_file_miss_and_slight_mismatch_performance_regression(self):
+        """25-line miss and slight mismatch on a 5,000-line file must stay fast.
+
+        Without pruning and early exit, 5,000 windows x 25 SequenceMatcher calls
+        (125,000 full SequenceMatcher.ratio() evaluations) takes >10 seconds.
+        """
+        import time
+        from tools.fuzzy_match import _strategy_context_aware
+
+        # Build a realistic 5,000-line synthetic Python file with varied line lengths
+        # (defs, docstrings, blank lines, conditionals, expressions, returns).
+        lines = []
+        for fn_idx in range(500):
+            lines.extend([
+                f"def handler_{fn_idx:03d}(ctx, payload, retry_limit={fn_idx % 5}):",
+                f'    """Process request batch {fn_idx}."""',
+                "    if not payload:",
+                "        return None",
+                f"    bucket = ctx.resolve_bucket('shard_{fn_idx % 19}', priority={fn_idx % 3})",
+                f"    result = bucket.dispatch(payload, trace_id='req_{fn_idx:04d}')",
+                "    if result.ok:",
+                f"        ctx.metrics.increment('handler_{fn_idx % 11}.ok')",
+                "        return result.value",
+                "",
+            ])
+        # Insert a unique 25-line target function at lines 4200..4224 so the
+        # slight-mismatch pattern has a single unambiguous match.
+        target_start = 4200
+        unique_target = [
+            "def reconcile_ledger_entries(account_id: str, entries: list) -> dict:",
+            '    """Aggregate debit and credit postings for a single account."""',
+            "    total_debit = 0.0",
+            "    total_credit = 0.0",
+            "    flagged_ids = []",
+            "    for entry in entries:",
+            "        if entry.account_id != account_id:",
+            "            continue",
+            "        amount = float(entry.amount_cents) / 100.0",
+            "        if entry.direction == 'DEBIT':",
+            "            total_debit += amount",
+            "        elif entry.direction == 'CREDIT':",
+            "            total_credit += amount",
+            "        else:",
+            "            flagged_ids.append(entry.entry_id)",
+            "    net_balance = round(total_credit - total_debit, 2)",
+            "    return {",
+            "        'account_id': account_id,",
+            "        'total_debit': round(total_debit, 2),",
+            "        'total_credit': round(total_credit, 2),",
+            "        'net_balance': net_balance,",
+            "        'flagged_ids': flagged_ids,",
+            "        'entry_count': len(entries),",
+            "    }",
+            "",
+        ]
+        lines[target_start:target_start + len(unique_target)] = unique_target
+        assert len(lines) == 5000
+        content = "\n".join(lines) + "\n"
+
+        # 25-line miss with varied realistic line lengths
+        miss_pattern = "\n".join([
+            "class UnrelatedRenderer:",
+            '    """Render SVG polygons onto an offscreen canvas."""',
+            "    def __init__(self, width: int, height: int, scale: float = 1.0):",
+            "        self.width = width",
+            "        self.height = height",
+            "        self.scale = scale",
+            "        self.layers = []",
+            "",
+            "    def add_polygon(self, vertices, stroke_color='#000000', fill_opacity=0.5):",
+            "        if len(vertices) < 3:",
+            "            raise ValueError('polygon needs at least 3 vertices')",
+            "        scaled = [(x * self.scale, y * self.scale) for x, y in vertices]",
+            "        self.layers.append((scaled, stroke_color, fill_opacity))",
+            "        return len(self.layers)",
+            "",
+            "    def export_svg(self) -> str:",
+            "        header = f'<svg width=\"{self.width}\" height=\"{self.height}\">'",
+            "        body = []",
+            "        for pts, color, opacity in self.layers:",
+            "            coords = ' '.join(f'{x:.1f},{y:.1f}' for x, y in pts)",
+            "            body.append(f'<polygon points=\"{coords}\" stroke=\"{color}\" fill-opacity=\"{opacity}\"/>')",
+            "        footer = '</svg>'",
+            "        return '\\n'.join([header, *body, footer])",
+            "",
+            "    # end of renderer",
+        ])
+        assert len(miss_pattern.split("\n")) == 25
+
+        start = time.perf_counter()
+        miss_matches = _strategy_context_aware(content, miss_pattern)
+        miss_elapsed = time.perf_counter() - start
+        assert miss_matches == []
+        assert miss_elapsed < 0.5, (
+            f"25-line miss on 5,000-line file took {miss_elapsed:.3f}s (budget < 0.5s)"
+        )
+
+        # 25-line slight mismatch matching the unique target at lines 4200..4224
+        slight_lines = list(unique_target)
+        # Perturb first, last, and several middle lines so exact/anchor strategies wouldn't match
+        slight_lines[0] = "def reconcile_ledger_entries_v2(acct: str, rows: list) -> dict:"
+        slight_lines[-1] = "    # trailing_comment_different_from_blank"
+        for k in (4, 8, 15, 20):
+            slight_lines[k] = slight_lines[k] + "  # edited"
+        slight_pattern = "\n".join(slight_lines)
+
+        start = time.perf_counter()
+        slight_matches = _strategy_context_aware(content, slight_pattern)
+        slight_elapsed = time.perf_counter() - start
+        assert len(slight_matches) == 1
+        matched_text = content[slight_matches[0][0]:slight_matches[0][1]]
+        assert matched_text == "\n".join(unique_target)
+        assert slight_elapsed < 0.5, (
+            f"25-line slight mismatch on 5,000-line file took {slight_elapsed:.3f}s (budget < 0.5s)"
+        )
+
+

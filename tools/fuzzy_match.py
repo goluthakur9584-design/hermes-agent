@@ -611,35 +611,111 @@ def _strategy_block_anchor(content: str, pattern: str) -> List[Tuple[int, int]]:
 def _strategy_context_aware(content: str, pattern: str) -> List[Tuple[int, int]]:
     """
     Strategy 9: Line-by-line similarity with 50% threshold.
-    
-    Finds blocks where at least 50% of lines have high similarity.
+
+    Finds blocks where at least 50% of lines have high similarity (>= 0.80).
+    Uses exact upper-bound pruning, per-call memoization, branch-and-bound
+    window exits, and prefix-sum line offsets while preserving exact match
+    semantics.
     """
     pattern_lines = pattern.split('\n')
     content_lines = content.split('\n')
-    
-    if not pattern_lines:
-        return []
-    
-    matches = []
+
     pattern_line_count = len(pattern_lines)
-    
-    for i in range(len(content_lines) - pattern_line_count + 1):
-        block_lines = content_lines[i:i + pattern_line_count]
-        
-        # Calculate line-by-line similarity
+    content_line_count = len(content_lines)
+    if pattern_line_count == 0 or content_line_count < pattern_line_count:
+        return []
+
+    # Precompute stripped lines and lengths once per call.
+    pattern_stripped = [line.strip() for line in pattern_lines]
+    pattern_lengths = [len(line) for line in pattern_stripped]
+    content_stripped = [line.strip() for line in content_lines]
+    content_lengths = [len(line) for line in content_stripped]
+
+    # Prebuild one SequenceMatcher per pattern line with b = p_stripped so its
+    # character-count table (fullbcount) is constructed once and reused across
+    # all candidate content lines via set_seq1() + quick_ratio().
+    pattern_matchers: List[SequenceMatcher] = []
+    for p_str in pattern_stripped:
+        matcher = SequenceMatcher(None, "", p_str)
+        matcher.quick_ratio()
+        pattern_matchers.append(matcher)
+
+    # Check longest pattern lines first so non-matching windows fail quickly.
+    check_order = sorted(
+        range(pattern_line_count),
+        key=lambda idx: pattern_lengths[idx],
+        reverse=True,
+    )
+    ordered_patterns = [
+        (p_idx, pattern_stripped[p_idx], pattern_lengths[p_idx], pattern_matchers[p_idx])
+        for p_idx in check_order
+    ]
+
+    required = (pattern_line_count + 1) // 2
+    max_misses = pattern_line_count - required
+    content_length = len(content)
+
+    # Per-call memoization cache keyed by (pattern_line_index, content_stripped_line).
+    pair_cache: dict[Tuple[int, str], bool] = {}
+    line_offsets: Optional[List[int]] = None
+    matches: List[Tuple[int, int]] = []
+
+    for i in range(content_line_count - pattern_line_count + 1):
         high_similarity_count = 0
-        for p_line, c_line in zip(pattern_lines, block_lines):
-            sim = SequenceMatcher(None, p_line.strip(), c_line.strip()).ratio()
-            if sim >= 0.80:
+        misses = 0
+
+        for p_idx, p_str, len_p, matcher in ordered_patterns:
+            c_idx = i + p_idx
+            c_str = content_stripped[c_idx]
+
+            # 1. Exact stripped equality -> immediate hit.
+            if p_str == c_str:
+                is_similar = True
+            else:
+                # 2. Exact integer length-ratio upper bound:
+                #    2 * min / (min + max) < 0.80  <=>  3 * min < 2 * max.
+                len_c = content_lengths[c_idx]
+                if len_p < len_c:
+                    too_different = 3 * len_p < 2 * len_c
+                else:
+                    too_different = 3 * len_c < 2 * len_p
+
+                if too_different:
+                    is_similar = False
+                else:
+                    # 3. Per-call memoization cache.
+                    cache_key = (p_idx, c_str)
+                    cached = pair_cache.get(cache_key)
+                    if cached is not None:
+                        is_similar = cached
+                    else:
+                        # 4. quick_ratio() upper bound on prebuilt pattern matcher.
+                        matcher.set_seq1(c_str)
+                        if matcher.quick_ratio() < 0.80:
+                            is_similar = False
+                        else:
+                            # 5. Exact ratio() with preserved (p_stripped, c_stripped) order.
+                            is_similar = SequenceMatcher(None, p_str, c_str).ratio() >= 0.80
+                        pair_cache[cache_key] = is_similar
+
+            if is_similar:
                 high_similarity_count += 1
-        
-        # Need at least 50% of lines to have high similarity
-        if high_similarity_count >= len(pattern_lines) * 0.5:
-            start_pos, end_pos = _calculate_line_positions(
-                content_lines, i, i + pattern_line_count, len(content)
-            )
-            matches.append((start_pos, end_pos))
-    
+                if high_similarity_count >= required:
+                    if line_offsets is None:
+                        line_offsets = [0] * (content_line_count + 1)
+                        offset = 0
+                        for idx, line in enumerate(content_lines):
+                            offset += len(line) + 1
+                            line_offsets[idx + 1] = offset
+                    start_pos = line_offsets[i]
+                    end_pos = min(content_length, line_offsets[i + pattern_line_count] - 1)
+                    matches.append((start_pos, end_pos))
+                    break
+            else:
+                misses += 1
+                if misses > max_misses:
+                    break
+
     return matches
 
 
