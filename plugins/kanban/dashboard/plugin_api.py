@@ -117,21 +117,18 @@ def _resolve_board(board: Optional[str]) -> Optional[str]:
 
 
 def _conn(board: Optional[str] = None):
-    """Open a kanban_db connection, creating the schema on first use.
+    """Open a kanban_db connection, initializing the schema on first use.
 
-    Every handler that mutates the DB goes through this so the plugin
-    self-heals on a fresh install (no user-visible "no such table"
-    error if somebody hits POST /tasks before GET /board).
-    ``init_db`` is idempotent.
+    :func:`kanban_db.connect` handles first-use initialization (health checks,
+    schema creation, and additive migrations) and caches each resolved path in
+    ``kanban_db._INITIALIZED_PATHS``. Subsequent calls in the same process
+    reuse the cache and avoid re-running ``PRAGMA integrity_check`` or
+    acquiring write locks.
 
     ``board`` is the query-param slug (already normalised by
     :func:`_resolve_board`). When ``None`` the active board is used
     via the resolution chain (env var → ``current`` file → ``default``).
     """
-    try:
-        kanban_db.init_db(board=board)
-    except Exception as exc:
-        log.warning("kanban init_db failed: %s", exc)
     return kanban_db.connect(board=board)
 
 

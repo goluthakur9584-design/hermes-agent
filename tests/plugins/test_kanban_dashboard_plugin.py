@@ -729,6 +729,81 @@ def test_board_auto_initializes_missing_db(tmp_path, monkeypatch):
     assert (home / "kanban.db").exists(), "init_db wasn't invoked by /board"
 
 
+def test_board_requests_do_not_reinit_or_rerun_integrity_check(kanban_home, monkeypatch):
+    """Repeated GET /board requests must reuse connect()'s _INITIALIZED_PATHS cache.
+
+    Regression test: calling kb.init_db() inside plugin_api._conn() evicted the
+    resolved DB path from _INITIALIZED_PATHS on every HTTP request, forcing a
+    full PRAGMA integrity_check, schema DDL, and BEGIN IMMEDIATE write lock on
+    every read-only request.
+    """
+    resolved_db = str((kanban_home / "kanban.db").resolve())
+    # Simulate a fresh process opening an already-existing kanban.db so the
+    # first request exercises both _guard_existing_db_is_healthy and schema init.
+    with kb._INIT_LOCK:
+        kb._INITIALIZED_PATHS.discard(resolved_db)
+
+    traced_sql: list[str] = []
+    real_sqlite_connect = kb._sqlite_connect
+
+    def _traced_sqlite_connect(path, *args, **kwargs):
+        conn = real_sqlite_connect(path, *args, **kwargs)
+        conn.set_trace_callback(traced_sql.append)
+        return conn
+
+    migrate_calls = 0
+    real_migrate = kb._migrate_add_optional_columns
+
+    def _counted_migrate(conn):
+        nonlocal migrate_calls
+        migrate_calls += 1
+        return real_migrate(conn)
+
+    init_db_calls = 0
+    real_init_db = kb.init_db
+
+    def _counted_init_db(*args, **kwargs):
+        nonlocal init_db_calls
+        init_db_calls += 1
+        return real_init_db(*args, **kwargs)
+
+    monkeypatch.setattr(kb, "_sqlite_connect", _traced_sqlite_connect)
+    monkeypatch.setattr(kb, "_migrate_add_optional_columns", _counted_migrate)
+    monkeypatch.setattr(kb, "init_db", _counted_init_db)
+
+    app = FastAPI()
+    app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
+    c = TestClient(app)
+
+    # First request in this process: initializes and validates the existing DB once.
+    r1 = c.get("/api/plugins/kanban/board")
+    assert r1.status_code == 200
+    assert resolved_db in kb._INITIALIZED_PATHS
+    assert init_db_calls == 0
+    assert migrate_calls == 1
+    first_integrity_checks = [
+        sql for sql in traced_sql if "integrity_check" in sql.lower()
+    ]
+    assert len(first_integrity_checks) == 1
+
+    # Subsequent steady-state requests must hit the cache: no integrity_check,
+    # no schema re-migration, no BEGIN IMMEDIATE write lock, and no cache eviction.
+    traced_sql.clear()
+    for _ in range(3):
+        r = c.get("/api/plugins/kanban/board")
+        assert r.status_code == 200
+        assert resolved_db in kb._INITIALIZED_PATHS
+
+    assert init_db_calls == 0
+    assert migrate_calls == 1
+    assert not any("integrity_check" in sql.lower() for sql in traced_sql), (
+        f"PRAGMA integrity_check re-ran on cached requests: {traced_sql}"
+    )
+    assert not any("begin immediate" in sql.lower() for sql in traced_sql), (
+        f"BEGIN IMMEDIATE write lock acquired on read-only requests: {traced_sql}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # WebSocket auth (query-param token)
 # ---------------------------------------------------------------------------
