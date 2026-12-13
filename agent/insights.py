@@ -163,6 +163,20 @@ class InsightsEngine:
             "top_sessions": top_sessions,
         }
 
+    def get_skill_breakdown(self, days: int = 30, source: Optional[str] = None) -> Dict[str, Any]:
+        """Compute only the skill usage breakdown without full report generation.
+
+        Args:
+            days: Number of days to look back (default: 30)
+            source: Optional filter by source platform
+
+        Returns:
+            Dict with summary counts and ranked top_skills list
+        """
+        cutoff = time.time() - (days * 86400)
+        skill_usage = self._get_skill_usage(cutoff, source)
+        return self._compute_skill_breakdown(skill_usage)
+
     # =========================================================================
     # Data gathering (SQL queries)
     # =========================================================================
@@ -297,7 +311,8 @@ class InsightsEngine:
                    FROM messages m
                    JOIN sessions s ON s.id = m.session_id
                    WHERE s.started_at >= ? AND s.source = ?
-                     AND m.role = 'assistant' AND m.tool_calls IS NOT NULL""",
+                     AND m.role = 'assistant' AND m.tool_calls IS NOT NULL
+                     AND (m.tool_calls LIKE '%skill_view%' OR m.tool_calls LIKE '%skill_manage%')""",
                 (cutoff, source),
             )
         else:
@@ -306,7 +321,8 @@ class InsightsEngine:
                    FROM messages m
                    JOIN sessions s ON s.id = m.session_id
                    WHERE s.started_at >= ?
-                     AND m.role = 'assistant' AND m.tool_calls IS NOT NULL""",
+                     AND m.role = 'assistant' AND m.tool_calls IS NOT NULL
+                     AND (m.tool_calls LIKE '%skill_view%' OR m.tool_calls LIKE '%skill_manage%')""",
                 (cutoff,),
             )
 
