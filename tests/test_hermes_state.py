@@ -4082,3 +4082,383 @@ class TestListCronJobRuns:
         detail = " ".join(row[-1] for row in plan)
         assert "USING INDEX" in detail or "USING COVERING INDEX" in detail, detail
         assert "idx_sessions_source" in detail, detail
+
+
+class TestSessionQueryOptimizationAndParity:
+    """Regression and parity tests for batched compression tips, single-scan
+    list_sessions_rich, deferred indexes, get_session_stats, and count_active_sessions.
+    """
+
+    def test_deferred_indexes_created_and_schema_version_unchanged(self, db):
+        from hermes_state import SCHEMA_VERSION
+
+        assert SCHEMA_VERSION == 16
+        rows = db._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+        ).fetchall()
+        index_names = {r[0] for r in rows}
+        expected = {
+            "idx_sessions_archived_started",
+            "idx_sessions_parent_started",
+            "idx_sessions_end_reason_compression",
+            "idx_messages_session_role_ts_id",
+        }
+        assert expected <= index_names
+
+    def test_list_sessions_rich_query_count_regression_with_20_compressed_chains(self, db):
+        """list_sessions_rich(limit=20, order_by_last_active=True) must execute at
+        most 2 SQL queries even when all 20 returned rows are 3-hop compression chains.
+        """
+        base = 1_700_000_000.0
+        with db._lock:
+            db._conn.execute("BEGIN")
+            for i in range(20):
+                root = f"chain-root-{i:02d}"
+                hop1 = f"chain-hop1-{i:02d}"
+                hop2 = f"chain-hop2-{i:02d}"
+                t0 = base + i * 100
+                db._conn.execute(
+                    "INSERT INTO sessions (id, source, started_at, ended_at, end_reason, message_count, title) "
+                    "VALUES (?, 'cli', ?, ?, 'compression', 2, ?)",
+                    (root, t0, t0 + 10, f"Root {i}"),
+                )
+                db._conn.execute(
+                    "INSERT INTO sessions (id, source, parent_session_id, started_at, ended_at, end_reason, message_count, title) "
+                    "VALUES (?, 'cli', ?, ?, ?, 'compression', 3, ?)",
+                    (hop1, root, t0 + 11, t0 + 20, f"Hop1 {i}"),
+                )
+                db._conn.execute(
+                    "INSERT INTO sessions (id, source, parent_session_id, started_at, ended_at, end_reason, message_count, title) "
+                    "VALUES (?, 'cli', ?, ?, NULL, NULL, 4, ?)",
+                    (hop2, hop1, t0 + 21, f"Tip {i}"),
+                )
+                db._conn.execute(
+                    "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+                    (hop2, f"Tip user message {i}", t0 + 30),
+                )
+            db._conn.execute("COMMIT")
+
+        queries: list[str] = []
+        db._conn.set_trace_callback(queries.append)
+        try:
+            rows = db.list_sessions_rich(limit=20, order_by_last_active=True)
+        finally:
+            db._conn.set_trace_callback(None)
+
+        assert len(queries) <= 2, f"Expected <=2 SQL queries, got {len(queries)}: {queries}"
+        assert len(rows) == 20
+        assert rows[0]["id"] == "chain-hop2-19"
+        assert rows[0]["_lineage_root_id"] == "chain-root-19"
+        assert rows[0]["title"] == "Tip 19"
+        assert rows[0]["preview"] == "Tip user message 19"
+        assert rows[-1]["id"] == "chain-hop2-00"
+        assert rows[-1]["_lineage_root_id"] == "chain-root-00"
+
+    def test_list_sessions_rich_parity_across_filters_and_ordering(self, db):
+        """Verify rows, field values, _lineage_root_id, id_query, filters, and tie-breakers."""
+        base = 1_700_000_000.0
+        with db._lock:
+            db._conn.execute("BEGIN")
+            # 1. Old compressed 3-hop chain with very recent tip activity
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, model, system_prompt, cwd, started_at, ended_at, end_reason, message_count, tool_call_count, title) "
+                "VALUES ('root-alpha', 'cli', 'model-old', 'sys-old', '/old', ?, ?, 'compression', 2, 1, 'Old Root')",
+                (base + 10, base + 20),
+            )
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, parent_session_id, started_at, ended_at, end_reason, message_count) "
+                "VALUES ('mid-beta', 'cli', 'root-alpha', ?, ?, 'compression', 3)",
+                (base + 21, base + 30),
+            )
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, model, system_prompt, cwd, parent_session_id, started_at, ended_at, end_reason, message_count, tool_call_count, title) "
+                "VALUES ('tip-gamma', 'cli', 'model-tip', 'sys-tip', '/tip', 'mid-beta', ?, NULL, NULL, 7, 4, 'Live Tip')",
+                (base + 31,),
+            )
+            db._conn.execute(
+                "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('tip-gamma', 'user', 'Hello from tip', ?)",
+                (base + 900,),
+            )
+            # 2. Two plain sessions with identical last_active & started_at to test tie-breaker (id DESC)
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, started_at, ended_at, message_count, title) "
+                "VALUES ('tie-a', 'telegram', ?, ?, 1, 'Tie A')",
+                (base + 500, base + 505),
+            )
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, started_at, ended_at, message_count, title) "
+                "VALUES ('tie-b', 'telegram', ?, ?, 1, 'Tie B')",
+                (base + 500, base + 505),
+            )
+            # 3. Cron session (for source / exclude_sources)
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, started_at, ended_at, message_count) "
+                "VALUES ('cron-1', 'cron', ?, ?, 1)",
+                (base + 600, base + 601),
+            )
+            # 4. Archived session
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, started_at, ended_at, message_count, archived) "
+                "VALUES ('arch-1', 'discord', ?, ?, 1, 1)",
+                (base + 700, base + 701),
+            )
+            # 5. Delegate child (must always be excluded when include_children=False)
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, parent_session_id, model_config, started_at, ended_at, message_count) "
+                "VALUES ('del-1', 'cli', 'tie-a', '{\"_delegate_from\": \"tie-a\"}', ?, ?, 1)",
+                (base + 501, base + 502),
+            )
+            db._conn.execute("COMMIT")
+
+        # order_by_last_active=True: tip-gamma (900) > cron-1 (600) > tie-b (500) > tie-a (500)
+        recent = db.list_sessions_rich(limit=20, order_by_last_active=True)
+        assert [r["id"] for r in recent] == ["tip-gamma", "cron-1", "tie-b", "tie-a"]
+        tip_entry = recent[0]
+        assert tip_entry["_lineage_root_id"] == "root-alpha"
+        assert tip_entry["started_at"] == base + 10  # root's started_at preserved
+        assert tip_entry["last_active"] == base + 900
+        assert tip_entry["message_count"] == 7
+        assert tip_entry["tool_call_count"] == 4
+        assert tip_entry["title"] == "Live Tip"
+        assert tip_entry["preview"] == "Hello from tip"
+        assert tip_entry["model"] == "model-tip"
+        assert tip_entry["system_prompt"] == "sys-tip"
+        assert tip_entry["cwd"] == "/tip"
+        assert "_effective_last_active" not in tip_entry
+
+        # order_by_last_active=False: sorted by root started_at DESC
+        by_created = db.list_sessions_rich(limit=20, order_by_last_active=False)
+        assert [r["id"] for r in by_created][0] == "cron-1"
+        assert [r["id"] for r in by_created][-1] == "tip-gamma"
+        assert by_created[-1]["_lineage_root_id"] == "root-alpha"
+
+        # project_compression_tips=False returns raw root
+        raw = db.list_sessions_rich(limit=20, project_compression_tips=False)
+        assert "root-alpha" in [r["id"] for r in raw]
+        assert "tip-gamma" not in [r["id"] for r in raw]
+
+        # id_query matching root, intermediate hop, tip, and plain session (case-insensitive)
+        for needle in ("ROOT-ALPHA", "mid-beta", "TIP-GAMMA"):
+            matched = db.list_sessions_rich(order_by_last_active=True, id_query=needle)
+            assert [r["id"] for r in matched] == ["tip-gamma"]
+            assert matched[0]["_lineage_root_id"] == "root-alpha"
+        matched_plain = db.list_sessions_rich(order_by_last_active=True, id_query="TIE-B")
+        assert [r["id"] for r in matched_plain] == ["tie-b"]
+
+        # archived_only / include_archived / source / exclude_sources
+        assert [r["id"] for r in db.list_sessions_rich(archived_only=True)] == ["arch-1"]
+        all_ids = {r["id"] for r in db.list_sessions_rich(include_archived=True)}
+        assert all_ids == {"tip-gamma", "cron-1", "tie-b", "tie-a", "arch-1"}
+        assert [r["id"] for r in db.list_sessions_rich(source="telegram", order_by_last_active=True)] == [
+            "tie-b",
+            "tie-a",
+        ]
+        assert "cron-1" not in [
+            r["id"] for r in db.list_sessions_rich(exclude_sources=["cron"], order_by_last_active=True)
+        ]
+
+    def test_read_only_unmigrated_db_without_new_indexes(self, tmp_path):
+        """SessionDB(read_only=True) must work on existing DBs lacking the new deferred indexes."""
+        db_path = tmp_path / "unmigrated.db"
+        wdb = SessionDB(db_path=db_path)
+        now = time.time()
+        with wdb._lock:
+            wdb._conn.execute("BEGIN")
+            wdb._conn.execute(
+                "INSERT INTO sessions (id, source, started_at, ended_at, end_reason, message_count) "
+                "VALUES ('ro-root', 'cli', ?, ?, 'compression', 1)",
+                (now - 500, now - 400),
+            )
+            wdb._conn.execute(
+                "INSERT INTO sessions (id, source, parent_session_id, started_at, ended_at, message_count) "
+                "VALUES ('ro-tip', 'cli', 'ro-root', ?, NULL, 2)",
+                (now - 50,),
+            )
+            wdb._conn.execute(
+                "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('ro-tip', 'user', 'active tip', ?)",
+                (now - 10,),
+            )
+            wdb._conn.execute(
+                "INSERT INTO sessions (id, source, started_at, ended_at, message_count, archived) "
+                "VALUES ('ro-arch', 'web', ?, ?, 1, 1)",
+                (now - 300, now - 200),
+            )
+            wdb._conn.execute("COMMIT")
+            # Drop the 4 new deferred indexes to simulate an unmigrated profile DB.
+            for idx in (
+                "idx_sessions_archived_started",
+                "idx_sessions_parent_started",
+                "idx_sessions_end_reason_compression",
+                "idx_messages_session_role_ts_id",
+            ):
+                wdb._conn.execute(f"DROP INDEX IF EXISTS {idx}")
+        wdb.close()
+
+        ro_db = SessionDB(db_path=db_path, read_only=True)
+        try:
+            recent = ro_db.list_sessions_rich(limit=10, order_by_last_active=True)
+            assert [r["id"] for r in recent] == ["ro-tip"]
+            assert recent[0]["_lineage_root_id"] == "ro-root"
+
+            created = ro_db.list_sessions_rich(limit=10, order_by_last_active=False)
+            assert [r["id"] for r in created] == ["ro-tip"]
+
+            searched = ro_db.list_sessions_rich(order_by_last_active=True, id_query="ro-root")
+            assert [r["id"] for r in searched] == ["ro-tip"]
+
+            assert ro_db.session_count(exclude_children=True) == 1
+            assert ro_db.count_active_sessions(window_seconds=300, now=now) == 1
+            stats = ro_db.get_session_stats()
+            assert stats["total"] == 3
+            assert stats["active_store"] == 2
+            assert stats["archived"] == 1
+            assert stats["by_source"] == {"cli": 1, "web": 1}
+        finally:
+            ro_db.close()
+
+    def test_get_session_stats_query_count_and_beyond_10000_sessions(self, db):
+        """get_session_stats must execute <=3 SQL queries and return exact counts >10,000."""
+        base = 1_700_000_000.0
+        with db._lock:
+            db._conn.execute("BEGIN")
+            # 10,050 listable root sessions: 6,000 cli, 4,000 telegram, 50 empty-source (-> 'cli')
+            rows = []
+            for i in range(6000):
+                rows.append((f"s-cli-{i}", "cli", base + i, 1 if i < 100 else 0))
+            for i in range(4000):
+                rows.append((f"s-tg-{i}", "telegram", base + 6000 + i, 0))
+            for i in range(50):
+                rows.append((f"s-empty-{i}", "", base + 10000 + i, 0))
+            db._conn.executemany(
+                "INSERT INTO sessions (id, source, started_at, archived) VALUES (?, ?, ?, ?)",
+                rows,
+            )
+            # Add 2 non-listable delegate children (included in total/active_store, excluded from by_source)
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, parent_session_id, model_config, started_at, archived) "
+                "VALUES ('del-child-1', 'cli', 's-cli-0', '{\"_delegate_from\": \"s-cli-0\"}', ?, 0)",
+                (base + 1,),
+            )
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, parent_session_id, model_config, started_at, archived) "
+                "VALUES ('del-child-2', 'telegram', 's-tg-0', '{\"_delegate_from\": \"s-tg-0\"}', ?, 0)",
+                (base + 6001,),
+            )
+            db._conn.execute(
+                "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s-cli-0', 'user', 'hi', ?)",
+                (base + 1,),
+            )
+            db._conn.execute("COMMIT")
+
+        queries: list[str] = []
+        db._conn.set_trace_callback(queries.append)
+        try:
+            stats = db.get_session_stats()
+        finally:
+            db._conn.set_trace_callback(None)
+
+        assert len(queries) <= 3, f"Expected <=3 SQL queries, got {len(queries)}"
+        assert stats["total"] == 10052
+        assert stats["archived"] == 100
+        assert stats["active_store"] == 9952
+        assert stats["messages"] == 1
+        assert stats["by_source"] == {"cli": 6050, "telegram": 4000}
+
+    def test_count_active_sessions_parity_and_single_query(self, db):
+        """count_active_sessions must match list_sessions_rich active filtering in 1 SQL query."""
+        now = 1_700_010_000.0
+        with db._lock:
+            db._conn.execute("BEGIN")
+            # 1. Open plain session, active 30s ago -> ACTIVE
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, started_at, ended_at) VALUES ('plain-active', 'cli', ?, NULL)",
+                (now - 500,),
+            )
+            db._conn.execute(
+                "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('plain-active', 'user', 'hi', ?)",
+                (now - 30,),
+            )
+            # 2. Open plain session, stale 600s ago -> INACTIVE
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, started_at, ended_at) VALUES ('plain-stale', 'cli', ?, NULL)",
+                (now - 600,),
+            )
+            # 3. Closed plain session, recent -> INACTIVE
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, started_at, ended_at) VALUES ('plain-closed', 'cli', ?, ?)",
+                (now - 20, now - 10),
+            )
+            # 4. Archived open plain session, recent -> INACTIVE
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, started_at, ended_at, archived) VALUES ('plain-arch', 'cli', ?, NULL, 1)",
+                (now - 10,),
+            )
+            # 5. Open delegate child, recent -> INACTIVE (not listable)
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, parent_session_id, model_config, started_at, ended_at) "
+                "VALUES ('del-active', 'cli', 'plain-active', '{\"_delegate_from\": \"plain-active\"}', ?, NULL)",
+                (now - 10,),
+            )
+            # 6. 3-hop compression chain with open active tip -> ACTIVE
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, started_at, ended_at, end_reason) "
+                "VALUES ('comp-root', 'cli', ?, ?, 'compression')",
+                (now - 2000, now - 1500),
+            )
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, parent_session_id, started_at, ended_at, end_reason) "
+                "VALUES ('comp-mid', 'cli', 'comp-root', ?, ?, 'compression')",
+                (now - 1400, now - 1000),
+            )
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, parent_session_id, started_at, ended_at) "
+                "VALUES ('comp-tip', 'cli', 'comp-mid', ?, NULL)",
+                (now - 900,),
+            )
+            db._conn.execute(
+                "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('comp-tip', 'user', 'still going', ?)",
+                (now - 15,),
+            )
+            # 7. Compressed chain with closed tip -> INACTIVE
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, started_at, ended_at, end_reason) "
+                "VALUES ('comp-done-root', 'cli', ?, ?, 'compression')",
+                (now - 2000, now - 1500),
+            )
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, parent_session_id, started_at, ended_at) "
+                "VALUES ('comp-done-tip', 'cli', 'comp-done-root', ?, ?)",
+                (now - 100, now - 5),
+            )
+            # 8. Archived compressed root with open active tip -> INACTIVE
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, started_at, ended_at, end_reason, archived) "
+                "VALUES ('comp-arch-root', 'cli', ?, ?, 'compression', 1)",
+                (now - 2000, now - 1500),
+            )
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, parent_session_id, started_at, ended_at) "
+                "VALUES ('comp-arch-tip', 'cli', 'comp-arch-root', ?, NULL)",
+                (now - 10,),
+            )
+            db._conn.execute("COMMIT")
+
+        # Reference count using previous list_sessions_rich(limit=50) logic
+        legacy_sessions = db.list_sessions_rich(limit=50)
+        expected = sum(
+            1
+            for s in legacy_sessions
+            if s.get("ended_at") is None
+            and (now - s.get("last_active", s.get("started_at", 0))) < 300
+        )
+
+        queries: list[str] = []
+        db._conn.set_trace_callback(queries.append)
+        try:
+            actual = db.count_active_sessions(window_seconds=300, now=now)
+        finally:
+            db._conn.set_trace_callback(None)
+
+        assert len(queries) == 1, f"Expected 1 SQL query, got {len(queries)}"
+        assert actual == expected == 2
+
