@@ -516,6 +516,104 @@ class TestWebServerEndpoints:
         assert row["is_default_profile"] is True
         assert isinstance(data.get("errors"), list)
 
+    def test_get_sessions_omits_blobs_and_preserves_scalar_contract(self):
+        """GET /api/sessions must omit system_prompt and model_config blobs
+        while retaining all 14 SessionInfo fields plus cwd and archived."""
+        from hermes_state import SessionDB
+
+        db = SessionDB()
+        try:
+            db.create_session(
+                session_id="no-blob-list",
+                source="cli",
+                model="gpt-5",
+                system_prompt="A" * 8192,
+                model_config={"temperature": 0.1, "padding": "B" * 4096},
+                cwd="/tmp/project-dir",
+            )
+            db.append_message(session_id="no-blob-list", role="user", content="hello world")
+        finally:
+            db.close()
+
+        resp = self.client.get("/api/sessions?limit=20&offset=0")
+        assert resp.status_code == 200
+        row = next(s for s in resp.json()["sessions"] if s["id"] == "no-blob-list")
+
+        assert "system_prompt" not in row
+        assert "model_config" not in row
+        required_fields = {
+            "id",
+            "source",
+            "model",
+            "title",
+            "started_at",
+            "ended_at",
+            "last_active",
+            "is_active",
+            "message_count",
+            "tool_call_count",
+            "input_tokens",
+            "output_tokens",
+            "preview",
+            "parent_session_id",
+            "cwd",
+            "archived",
+        }
+        assert required_fields.issubset(row.keys())
+        assert row["cwd"] == "/tmp/project-dir"
+        assert row["archived"] is False
+
+    def test_profiles_sessions_omits_blobs_and_preserves_scalar_contract(self):
+        """GET /api/profiles/sessions must omit system_prompt and model_config
+        blobs while retaining all required dashboard and desktop metadata."""
+        from hermes_state import SessionDB
+
+        db = SessionDB()
+        try:
+            db.create_session(
+                session_id="no-blob-profile",
+                source="cli",
+                model="gpt-5",
+                system_prompt="X" * 8192,
+                model_config={"padding": "Y" * 4096},
+                cwd="/tmp/profile-dir",
+            )
+            db.append_message(session_id="no-blob-profile", role="user", content="profile msg")
+        finally:
+            db.close()
+
+        resp = self.client.get("/api/profiles/sessions?limit=20&min_messages=0")
+        assert resp.status_code == 200
+        row = next(s for s in resp.json()["sessions"] if s["id"] == "no-blob-profile")
+
+        assert "system_prompt" not in row
+        assert "model_config" not in row
+        required_fields = {
+            "id",
+            "source",
+            "model",
+            "title",
+            "started_at",
+            "ended_at",
+            "last_active",
+            "is_active",
+            "message_count",
+            "tool_call_count",
+            "input_tokens",
+            "output_tokens",
+            "preview",
+            "parent_session_id",
+            "cwd",
+            "archived",
+            "profile",
+            "is_default_profile",
+        }
+        assert required_fields.issubset(row.keys())
+        assert row["cwd"] == "/tmp/profile-dir"
+        assert row["archived"] is False
+        assert row["profile"] == "default"
+        assert row["is_default_profile"] is True
+
     def test_profiles_sessions_rejects_unknown_archived_value(self):
         resp = self.client.get("/api/profiles/sessions?archived=bogus")
         assert resp.status_code == 400
