@@ -791,6 +791,9 @@ def test_session_branch_persists_branched_from_marker(server, monkeypatch):
         def append_message(self, **_kwargs):
             return None
 
+        def append_messages(self, _session_id, _messages):
+            return []
+
         def set_session_title(self, _key, _title):
             return None
 
