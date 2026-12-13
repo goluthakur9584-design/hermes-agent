@@ -1252,7 +1252,7 @@ def test_migration_renames_legacy_event_kinds(tmp_path, monkeypatch):
                     (tid, old, now),
                 )
         # Re-run init_db — the migration pass should rename them.
-        kb.init_db()
+        kb.init_db(force=True)
         rows = conn.execute(
             "SELECT kind FROM task_events WHERE task_id = ? ORDER BY id", (tid,),
         ).fetchall()
@@ -1723,7 +1723,7 @@ def test_migration_backfills_inflight_run_for_legacy_db(kanban_home):
         assert kb.get_task(conn, tid).current_run_id is None
 
         # Re-run init_db — migration backfill should kick in.
-        kb.init_db()
+        kb.init_db(force=True)
         conn2 = kb.connect()
         try:
             runs = kb.list_runs(conn2, tid)
@@ -2355,7 +2355,7 @@ def test_migration_backfill_idempotent_under_re_run(tmp_path, monkeypatch):
         # Re-run init_db 3x — each should detect the orphan-inflight and
         # install exactly ONE run row, not three.
         for _ in range(3):
-            kb.init_db()
+            kb.init_db(force=True)
 
         runs = kb.list_runs(conn, tid)
         assert len(runs) == 1, f"expected exactly 1 backfilled run, got {len(runs)}"

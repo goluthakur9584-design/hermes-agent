@@ -2252,3 +2252,61 @@ def test_dashboard_failed_card_highlight_class_exists():
     assert "hermes-kanban-card--failed" in js
     assert "hermes-kanban-card--failed" in css
     assert "failedIds" in js
+
+
+def test_dashboard_conn_skips_init_db_and_integrity_check_on_steady_state(
+    kanban_home, monkeypatch
+):
+    """Steady-state dashboard _conn() must open 1 SQLite connection with 7 setup
+    statements and 0 init_db / PRAGMA integrity_check / BEGIN IMMEDIATE calls."""
+    _load_plugin_router()
+    plugin_mod = sys.modules["hermes_dashboard_plugin_kanban_test"]
+
+    # Warm-up: fixture already initialized the default board DB.
+    init_db_calls: list[object] = []
+    real_init_db = kb.init_db
+
+    def _spy_init_db(*args, **kwargs):
+        init_db_calls.append((args, kwargs))
+        return real_init_db(*args, **kwargs)
+
+    connections_opened = 0
+    traced_sql: list[str] = []
+    real_sqlite_connect = kb._sqlite_connect
+
+    def _spy_sqlite_connect(path: Path):
+        nonlocal connections_opened
+        connections_opened += 1
+        conn = real_sqlite_connect(path)
+        conn.set_trace_callback(traced_sql.append)
+        return conn
+
+    monkeypatch.setattr(kb, "init_db", _spy_init_db)
+    monkeypatch.setattr(kb, "_sqlite_connect", _spy_sqlite_connect)
+
+    conn = plugin_mod._conn()
+    try:
+        assert init_db_calls == []
+        assert connections_opened == 1
+        # _sqlite_connect executes PRAGMA busy_timeout before returning, so
+        # set_trace_callback records the 6 PRAGMAs run in connect() after
+        # _sqlite_connect returns (total 7 statements including busy_timeout).
+        assert len(traced_sql) == 6
+        assert all("integrity_check" not in s.lower() for s in traced_sql)
+        assert all("begin immediate" not in s.lower() for s in traced_sql)
+    finally:
+        conn.close()
+
+    # Also verify an actual GET /board request never invokes init_db or integrity_check.
+    connections_opened = 0
+    traced_sql.clear()
+    app = FastAPI()
+    app.include_router(plugin_mod.router, prefix="/api/plugins/kanban")
+    c = TestClient(app)
+    r = c.get("/api/plugins/kanban/board")
+    assert r.status_code == 200
+    assert init_db_calls == []
+    assert connections_opened == 1
+    assert all("integrity_check" not in s.lower() for s in traced_sql)
+    assert all("begin immediate" not in s.lower() for s in traced_sql)
+

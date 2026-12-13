@@ -1528,25 +1528,41 @@ def init_db(
     db_path: Optional[Path] = None,
     *,
     board: Optional[str] = None,
+    force: bool = False,
 ) -> Path:
     """Create the schema if it doesn't exist; return the path used.
 
-    Kept as a public entry point so CLI ``hermes kanban init`` and the
-    daemon have something explicit to call. Unlike :func:`connect`'s
-    first-time auto-init (which caches by path), ``init_db`` always
-    re-runs the migration pass. Callers that know the on-disk schema
-    may have drifted — tests that write legacy event kinds directly,
-    external tools that upgrade an old DB file — can call this to
-    force re-migration.
+    By default (``force=False``), this is a cheap idempotent guard: if
+    the resolved path is already in the per-process
+    :data:`_INITIALIZED_PATHS` cache and still exists on disk with a
+    non-zero size, it returns immediately without opening a SQLite
+    connection or running ``PRAGMA integrity_check``. If the cached file
+    was deleted or truncated on disk, the stale cache entry is evicted
+    and the database is recreated.
+
+    Pass ``force=True`` to explicitly evict the cached path and re-run
+    the header/integrity checks, schema DDL, and additive migrations —
+    for example from ``hermes kanban init``, external upgrade tools, or
+    tests that inject legacy rows directly into an already-initialized DB.
     """
     if db_path is not None:
         path = db_path
     else:
         path = kanban_db_path(board=board)
+    resolved_path = path.resolve()
+    resolved = str(resolved_path)
+    if not force:
+        with _INIT_LOCK:
+            if resolved in _INITIALIZED_PATHS:
+                try:
+                    if resolved_path.exists() and resolved_path.stat().st_size > 0:
+                        return path
+                except OSError:
+                    pass
+                _INITIALIZED_PATHS.discard(resolved)
     path.parent.mkdir(parents=True, exist_ok=True)
-    resolved = str(path.resolve())
-    # Clear the cache entry so the underlying connect() re-runs the
-    # schema + migration pass unconditionally.
+    # Clear the cache entry so the underlying connect() runs the full
+    # integrity + schema + migration pass.
     with _INIT_LOCK:
         _INITIALIZED_PATHS.discard(resolved)
     with contextlib.closing(connect(path)):
