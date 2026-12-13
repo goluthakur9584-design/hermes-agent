@@ -1441,21 +1441,23 @@ async def delete_managed_file(payload: ManagedFileDelete, request: Request):
         raise HTTPException(status_code=400, detail="Cannot delete the managed files root")
     if target.parent == target:
         raise HTTPException(status_code=400, detail="Cannot delete the filesystem root")
-    if not target.exists():
-        raise HTTPException(status_code=404, detail="Path not found")
 
-    try:
-        if target.is_dir():
-            if payload.recursive:
-                shutil.rmtree(target)
+    def _delete() -> None:
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="Path not found")
+        try:
+            if target.is_dir():
+                if payload.recursive:
+                    shutil.rmtree(target)
+                else:
+                    target.rmdir()
             else:
-                target.rmdir()
-        else:
-            target.unlink()
-    except OSError as exc:
-        status_code = 409 if target.is_dir() and not payload.recursive else 500
-        raise HTTPException(status_code=status_code, detail=f"Could not delete path: {exc}")
+                target.unlink()
+        except OSError as exc:
+            status_code = 409 if target.is_dir() and not payload.recursive else 500
+            raise HTTPException(status_code=status_code, detail=f"Could not delete path: {exc}")
 
+    await asyncio.to_thread(_delete)
     return {"ok": True, "path": display_path, **_managed_response_meta(policy)}
 
 
@@ -1536,8 +1538,11 @@ async def fs_git_root(path: str):
 
 @app.get("/api/fs/default-cwd")
 async def fs_default_cwd():
-    cwd = _fs_default_cwd()
-    return {"cwd": cwd, "branch": _fs_git_branch(cwd)}
+    def _resolve() -> Dict[str, str]:
+        cwd = _fs_default_cwd()
+        return {"cwd": cwd, "branch": _fs_git_branch(cwd)}
+
+    return await asyncio.to_thread(_resolve)
 
 
 @app.get("/api/status")
@@ -1610,20 +1615,18 @@ async def get_status():
     if gateway_running and gateway_state is None and remote_health_body is not None:
         gateway_state = "running"
 
+    def _count_active_sessions(db) -> int:
+        sessions = db.list_sessions_rich(limit=50)
+        now = time.time()
+        return sum(
+            1 for s in sessions
+            if s.get("ended_at") is None
+            and (now - s.get("last_active", s.get("started_at", 0))) < 300
+        )
+
     active_sessions = 0
     try:
-        from hermes_state import SessionDB
-        db = SessionDB()
-        try:
-            sessions = db.list_sessions_rich(limit=50)
-            now = time.time()
-            active_sessions = sum(
-                1 for s in sessions
-                if s.get("ended_at") is None
-                and (now - s.get("last_active", s.get("started_at", 0))) < 300
-            )
-        finally:
-            db.close()
+        active_sessions = await _run_session_db(_count_active_sessions)
     except Exception:
         pass
 
@@ -2558,47 +2561,45 @@ async def get_sessions(
             status_code=400,
             detail="order must be one of: created, recent",
         )
+    def _query(db):
+        min_message_count = max(0, min_messages)
+        archived_only = archived == "only"
+        include_archived = archived == "include"
+        # Optional source scoping: ``source`` includes a single class,
+        # ``exclude_sources`` (comma-separated) drops classes. The desktop
+        # uses these to split recents (exclude=cron) from the cron-jobs
+        # section (source=cron) into two independent lists.
+        exclude_list = [s for s in (exclude_sources or "").split(",") if s.strip()]
+        sessions = db.list_sessions_rich(
+            source=source or None,
+            exclude_sources=exclude_list or None,
+            limit=limit,
+            offset=offset,
+            min_message_count=min_message_count,
+            include_archived=include_archived,
+            archived_only=archived_only,
+            order_by_last_active=order == "recent",
+        )
+        total = db.session_count(
+            source=source or None,
+            exclude_sources=exclude_list or None,
+            min_message_count=min_message_count,
+            include_archived=include_archived,
+            archived_only=archived_only,
+            exclude_children=True,
+        )
+        now = time.time()
+        for s in sessions:
+            s["is_active"] = (
+                s.get("ended_at") is None
+                and (now - s.get("last_active", s.get("started_at", 0))) < 300
+            )
+            # SQLite stores the flag as 0/1; expose a real JSON boolean.
+            s["archived"] = bool(s.get("archived"))
+        return {"sessions": sessions, "total": total, "limit": limit, "offset": offset}
+
     try:
-        from hermes_state import SessionDB
-        db = SessionDB()
-        try:
-            min_message_count = max(0, min_messages)
-            archived_only = archived == "only"
-            include_archived = archived == "include"
-            # Optional source scoping: ``source`` includes a single class,
-            # ``exclude_sources`` (comma-separated) drops classes. The desktop
-            # uses these to split recents (exclude=cron) from the cron-jobs
-            # section (source=cron) into two independent lists.
-            exclude_list = [s for s in (exclude_sources or "").split(",") if s.strip()]
-            sessions = db.list_sessions_rich(
-                source=source or None,
-                exclude_sources=exclude_list or None,
-                limit=limit,
-                offset=offset,
-                min_message_count=min_message_count,
-                include_archived=include_archived,
-                archived_only=archived_only,
-                order_by_last_active=order == "recent",
-            )
-            total = db.session_count(
-                source=source or None,
-                exclude_sources=exclude_list or None,
-                min_message_count=min_message_count,
-                include_archived=include_archived,
-                archived_only=archived_only,
-                exclude_children=True,
-            )
-            now = time.time()
-            for s in sessions:
-                s["is_active"] = (
-                    s.get("ended_at") is None
-                    and (now - s.get("last_active", s.get("started_at", 0))) < 300
-                )
-                # SQLite stores the flag as 0/1; expose a real JSON boolean.
-                s["archived"] = bool(s.get("archived"))
-            return {"sessions": sessions, "total": total, "limit": limit, "offset": offset}
-        finally:
-            db.close()
+        return await _run_session_db(_query)
     except Exception:
         _log.exception("GET /api/sessions failed")
         raise HTTPException(status_code=500, detail="Internal server error")
@@ -2629,98 +2630,101 @@ async def get_profiles_sessions(
     if order not in ("created", "recent"):
         raise HTTPException(status_code=400, detail="order must be one of: created, recent")
 
-    from hermes_state import SessionDB
-    from hermes_cli import profiles as profiles_mod
+    def _load() -> Dict[str, Any]:
+        from hermes_state import SessionDB
+        from hermes_cli import profiles as profiles_mod
 
-    targets: List[Tuple[str, Path]] = []
-    if profile and profile != "all":
-        name, home = _cron_profile_home(profile)
-        targets.append((name, home))
-    else:
-        try:
-            infos = profiles_mod.list_profiles()
-            targets = [(info.name, info.path) for info in infos]
-        except Exception:
-            _log.exception("GET /api/profiles/sessions: list_profiles failed")
-            targets = []
-        if not targets:
-            targets.append(("default", profiles_mod.get_profile_dir("default")))
+        targets: List[Tuple[str, Path]] = []
+        if profile and profile != "all":
+            name, home = _cron_profile_home(profile)
+            targets.append((name, home))
+        else:
+            try:
+                infos = profiles_mod.list_profiles()
+                targets = [(info.name, info.path) for info in infos]
+            except Exception:
+                _log.exception("GET /api/profiles/sessions: list_profiles failed")
+                targets = []
+            if not targets:
+                targets.append(("default", profiles_mod.get_profile_dir("default")))
 
-    min_message_count = max(0, min_messages)
-    archived_only = archived == "only"
-    include_archived = archived == "include"
-    # Source scoping (see /api/sessions): recents pass exclude_sources=cron,
-    # the cron-jobs section passes source=cron — two independent lists so
-    # newest cron sessions can't starve the recents page.
-    source_filter = source or None
-    exclude_list = [s for s in (exclude_sources or "").split(",") if s.strip()]
-    # Over-fetch per profile so the merged+sorted window is correct for the
-    # requested page. Capped so a huge profile can't blow up the response.
-    per_profile = min(max(limit + offset, limit), 500)
+        min_message_count = max(0, min_messages)
+        archived_only = archived == "only"
+        include_archived = archived == "include"
+        # Source scoping (see /api/sessions): recents pass exclude_sources=cron,
+        # the cron-jobs section passes source=cron — two independent lists so
+        # newest cron sessions can't starve the recents page.
+        source_filter = source or None
+        exclude_list = [s for s in (exclude_sources or "").split(",") if s.strip()]
+        # Over-fetch per profile so the merged+sorted window is correct for the
+        # requested page. Capped so a huge profile can't blow up the response.
+        per_profile = min(max(limit + offset, limit), 500)
 
-    merged: List[Dict[str, Any]] = []
-    total = 0
-    profile_totals: Dict[str, int] = {}
-    errors: List[Dict[str, str]] = []
-    now = time.time()
-    for name, home in targets:
-        db_path = Path(home) / "state.db"
-        if not db_path.exists():
-            continue
-        try:
-            # Read-only: this loop runs on every sidebar refresh, so it must
-            # never DDL/write-lock another profile's live DB (see SessionDB
-            # read_only docstring).
-            db = SessionDB(db_path=db_path, read_only=True)
-        except Exception as exc:
-            errors.append({"profile": name, "error": str(exc)})
-            continue
-        try:
-            rows = db.list_sessions_rich(
-                source=source_filter,
-                exclude_sources=exclude_list or None,
-                limit=per_profile,
-                offset=0,
-                min_message_count=min_message_count,
-                include_archived=include_archived,
-                archived_only=archived_only,
-                order_by_last_active=order == "recent",
-            )
-            profile_total = db.session_count(
-                source=source_filter,
-                exclude_sources=exclude_list or None,
-                min_message_count=min_message_count,
-                include_archived=include_archived,
-                archived_only=archived_only,
-                exclude_children=True,
-            )
-            total += profile_total
-            profile_totals[name] = profile_total
-            for s in rows:
-                s["profile"] = name
-                s["is_default_profile"] = name == "default"
-                s["is_active"] = (
-                    s.get("ended_at") is None
-                    and (now - s.get("last_active", s.get("started_at", 0))) < 300
+        merged: List[Dict[str, Any]] = []
+        total = 0
+        profile_totals: Dict[str, int] = {}
+        errors: List[Dict[str, str]] = []
+        now = time.time()
+        for name, home in targets:
+            db_path = Path(home) / "state.db"
+            if not db_path.exists():
+                continue
+            try:
+                # Read-only: this loop runs on every sidebar refresh, so it must
+                # never DDL/write-lock another profile's live DB (see SessionDB
+                # read_only docstring).
+                db = SessionDB(db_path=db_path, read_only=True)
+            except Exception as exc:
+                errors.append({"profile": name, "error": str(exc)})
+                continue
+            try:
+                rows = db.list_sessions_rich(
+                    source=source_filter,
+                    exclude_sources=exclude_list or None,
+                    limit=per_profile,
+                    offset=0,
+                    min_message_count=min_message_count,
+                    include_archived=include_archived,
+                    archived_only=archived_only,
+                    order_by_last_active=order == "recent",
                 )
-                s["archived"] = bool(s.get("archived"))
-                merged.append(s)
-        except Exception as exc:
-            errors.append({"profile": name, "error": str(exc)})
-        finally:
-            db.close()
+                profile_total = db.session_count(
+                    source=source_filter,
+                    exclude_sources=exclude_list or None,
+                    min_message_count=min_message_count,
+                    include_archived=include_archived,
+                    archived_only=archived_only,
+                    exclude_children=True,
+                )
+                total += profile_total
+                profile_totals[name] = profile_total
+                for s in rows:
+                    s["profile"] = name
+                    s["is_default_profile"] = name == "default"
+                    s["is_active"] = (
+                        s.get("ended_at") is None
+                        and (now - s.get("last_active", s.get("started_at", 0))) < 300
+                    )
+                    s["archived"] = bool(s.get("archived"))
+                    merged.append(s)
+            except Exception as exc:
+                errors.append({"profile": name, "error": str(exc)})
+            finally:
+                db.close()
 
-    sort_key = "last_active" if order == "recent" else "started_at"
-    merged.sort(key=lambda s: s.get(sort_key) or s.get("started_at") or 0, reverse=True)
-    window = merged[offset:offset + limit]
-    return {
-        "sessions": window,
-        "total": total,
-        "profile_totals": profile_totals,
-        "limit": limit,
-        "offset": offset,
-        "errors": errors,
-    }
+        sort_key = "last_active" if order == "recent" else "started_at"
+        merged.sort(key=lambda s: s.get(sort_key) or s.get("started_at") or 0, reverse=True)
+        window = merged[offset:offset + limit]
+        return {
+            "sessions": window,
+            "total": total,
+            "profile_totals": profile_totals,
+            "limit": limit,
+            "offset": offset,
+            "errors": errors,
+        }
+
+    return await asyncio.to_thread(_load)
 
 
 @app.get("/api/sessions/search")
@@ -2737,150 +2741,148 @@ async def search_sessions(q: str = "", limit: int = 20):
     """
     if not q or not q.strip():
         return {"results": []}
-    try:
-        from hermes_state import SessionDB
-        db = SessionDB()
-        try:
-            safe_limit = max(1, min(int(limit or 20), 100))
+    def _search(db):
+        safe_limit = max(1, min(int(limit or 20), 100))
 
-            # Walk parent_session_id to the compression root, memoized so a
-            # chain of compression segments only costs one walk. We deliberately
-            # stop at branch/delegate edges: those sessions may diverge from the
-            # parent and should remain searchable on their own.
-            root_cache: dict = {}
+        # Walk parent_session_id to the compression root, memoized so a
+        # chain of compression segments only costs one walk. We deliberately
+        # stop at branch/delegate edges: those sessions may diverge from the
+        # parent and should remain searchable on their own.
+        root_cache: dict = {}
 
-            def compression_root(session_id: str) -> str:
-                if not session_id:
-                    return session_id
-                if session_id in root_cache:
-                    return root_cache[session_id]
-                chain = []
-                cur = session_id
-                visited = set()
-                root = session_id
-                while cur and cur not in visited:
-                    visited.add(cur)
-                    chain.append(cur)
-                    if cur in root_cache:
-                        root = root_cache[cur]
-                        break
-                    try:
-                        s = db.get_session(cur)
-                    except Exception:
-                        s = None
-                    if not s:
-                        root = cur
-                        break
-                    parent = s.get("parent_session_id") if isinstance(s, dict) else None
-                    if not parent:
-                        root = cur
-                        break
-                    try:
-                        parent_session = db.get_session(parent)
-                    except Exception:
-                        parent_session = None
-                    if not parent_session:
-                        root = cur
-                        break
-                    parent_ended_at = parent_session.get("ended_at")
-                    started_at = s.get("started_at")
-                    is_compression_edge = (
-                        parent_session.get("end_reason") == "compression"
-                        and parent_ended_at is not None
-                        and started_at is not None
-                        and started_at >= parent_ended_at
-                    )
-                    if not is_compression_edge:
-                        root = cur
-                        break
-                    cur = parent
-                for node in chain:
-                    root_cache[node] = root
-                return root
-
-            tip_cache: dict = {}
-
-            def lineage_tip(root_id: str) -> str:
-                if root_id in tip_cache:
-                    return tip_cache[root_id]
-                tip = root_id
-                try:
-                    resolved = db.get_compression_tip(root_id)
-                    if resolved:
-                        tip = resolved
-                except Exception:
-                    pass
-                tip_cache[root_id] = tip
-                return tip
-
-            # Both ID matches and content matches share one keyspace, keyed by
-            # compression lineage root, so an id-hit and a content-hit on the
-            # same logical conversation collapse to a single result. The first
-            # hit for a lineage wins; ID matches run first and take priority.
-            seen: dict = {}
-
-            def add_lineage_result(raw_sid: str, payload: dict) -> None:
-                if not raw_sid:
-                    return
-                root = compression_root(raw_sid)
-                if root in seen or len(seen) >= safe_limit:
-                    return
-                payload = dict(payload)
-                payload["session_id"] = lineage_tip(root)
-                payload["lineage_root"] = root
-                seen[root] = payload
-
-            # Direct ID matches first: users often paste a session id from CLI,
-            # logs, or another Hermes surface. FTS can't find those unless the
-            # id happens to appear in message text. search_sessions_by_id is
-            # SQL-bounded, so this stays cheap even with thousands of sessions.
-            for row in db.search_sessions_by_id(q, limit=safe_limit, include_archived=True):
-                sid = row.get("id")
-                preview = (row.get("preview") or "").strip()
-                snippet = preview or f"Session ID: {sid}"
-                add_lineage_result(
-                    sid,
-                    {
-                        "snippet": snippet,
-                        "role": None,
-                        "source": row.get("source"),
-                        "model": row.get("model"),
-                        "session_started": row.get("started_at"),
-                    },
-                )
-
-            # Auto-add prefix wildcards so partial words match
-            # e.g. "nimb" → "nimb*" matches "nimby"
-            # Preserve quoted phrases and existing wildcards as-is
-            import re
-            terms = []
-            for token in re.findall(r'"[^"]*"|\S+', q.strip()):
-                if token.startswith('"') or token.endswith("*"):
-                    terms.append(token)
-                else:
-                    terms.append(token + "*")
-            prefix_query = " ".join(terms)
-            # Over-fetch so lineage dedup can still surface `limit` distinct
-            # conversations even when several hits collapse onto one root.
-            fetch_limit = max(safe_limit * 5, 50)
-            matches = db.search_messages(query=prefix_query, limit=fetch_limit)
-
-            for m in matches:
-                if len(seen) >= safe_limit:
+        def compression_root(session_id: str) -> str:
+            if not session_id:
+                return session_id
+            if session_id in root_cache:
+                return root_cache[session_id]
+            chain = []
+            cur = session_id
+            visited = set()
+            root = session_id
+            while cur and cur not in visited:
+                visited.add(cur)
+                chain.append(cur)
+                if cur in root_cache:
+                    root = root_cache[cur]
                     break
-                add_lineage_result(
-                    m["session_id"],
-                    {
-                        "snippet": m.get("snippet", ""),
-                        "role": m.get("role"),
-                        "source": m.get("source"),
-                        "model": m.get("model"),
-                        "session_started": m.get("session_started"),
-                    },
+                try:
+                    s = db.get_session(cur)
+                except Exception:
+                    s = None
+                if not s:
+                    root = cur
+                    break
+                parent = s.get("parent_session_id") if isinstance(s, dict) else None
+                if not parent:
+                    root = cur
+                    break
+                try:
+                    parent_session = db.get_session(parent)
+                except Exception:
+                    parent_session = None
+                if not parent_session:
+                    root = cur
+                    break
+                parent_ended_at = parent_session.get("ended_at")
+                started_at = s.get("started_at")
+                is_compression_edge = (
+                    parent_session.get("end_reason") == "compression"
+                    and parent_ended_at is not None
+                    and started_at is not None
+                    and started_at >= parent_ended_at
                 )
-            return {"results": list(seen.values())}
-        finally:
-            db.close()
+                if not is_compression_edge:
+                    root = cur
+                    break
+                cur = parent
+            for node in chain:
+                root_cache[node] = root
+            return root
+
+        tip_cache: dict = {}
+
+        def lineage_tip(root_id: str) -> str:
+            if root_id in tip_cache:
+                return tip_cache[root_id]
+            tip = root_id
+            try:
+                resolved = db.get_compression_tip(root_id)
+                if resolved:
+                    tip = resolved
+            except Exception:
+                pass
+            tip_cache[root_id] = tip
+            return tip
+
+        # Both ID matches and content matches share one keyspace, keyed by
+        # compression lineage root, so an id-hit and a content-hit on the
+        # same logical conversation collapse to a single result. The first
+        # hit for a lineage wins; ID matches run first and take priority.
+        seen: dict = {}
+
+        def add_lineage_result(raw_sid: str, payload: dict) -> None:
+            if not raw_sid:
+                return
+            root = compression_root(raw_sid)
+            if root in seen or len(seen) >= safe_limit:
+                return
+            payload = dict(payload)
+            payload["session_id"] = lineage_tip(root)
+            payload["lineage_root"] = root
+            seen[root] = payload
+
+        # Direct ID matches first: users often paste a session id from CLI,
+        # logs, or another Hermes surface. FTS can't find those unless the
+        # id happens to appear in message text. search_sessions_by_id is
+        # SQL-bounded, so this stays cheap even with thousands of sessions.
+        for row in db.search_sessions_by_id(q, limit=safe_limit, include_archived=True):
+            sid = row.get("id")
+            preview = (row.get("preview") or "").strip()
+            snippet = preview or f"Session ID: {sid}"
+            add_lineage_result(
+                sid,
+                {
+                    "snippet": snippet,
+                    "role": None,
+                    "source": row.get("source"),
+                    "model": row.get("model"),
+                    "session_started": row.get("started_at"),
+                },
+            )
+
+        # Auto-add prefix wildcards so partial words match
+        # e.g. "nimb" → "nimb*" matches "nimby"
+        # Preserve quoted phrases and existing wildcards as-is
+        import re
+        terms = []
+        for token in re.findall(r'"[^"]*"|\S+', q.strip()):
+            if token.startswith('"') or token.endswith("*"):
+                terms.append(token)
+            else:
+                terms.append(token + "*")
+        prefix_query = " ".join(terms)
+        # Over-fetch so lineage dedup can still surface `limit` distinct
+        # conversations even when several hits collapse onto one root.
+        fetch_limit = max(safe_limit * 5, 50)
+        matches = db.search_messages(query=prefix_query, limit=fetch_limit)
+
+        for m in matches:
+            if len(seen) >= safe_limit:
+                break
+            add_lineage_result(
+                m["session_id"],
+                {
+                    "snippet": m.get("snippet", ""),
+                    "role": m.get("role"),
+                    "source": m.get("source"),
+                    "model": m.get("model"),
+                    "session_started": m.get("session_started"),
+                },
+            )
+        return {"results": list(seen.values())}
+
+    try:
+        return await _run_session_db(_search)
     except Exception:
         _log.exception("GET /api/sessions/search failed")
         raise HTTPException(status_code=500, detail="Search failed")
@@ -3599,8 +3601,8 @@ async def validate_provider_credential(body: EnvVarUpdate, request: Request):
         api_key = (body.api_key or "").strip()
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
         try:
-            with httpx.Client(timeout=httpx.Timeout(8.0)) as client:
-                resp = client.get(url, headers=headers)
+            async with httpx.AsyncClient(timeout=httpx.Timeout(8.0)) as client:
+                resp = await client.get(url, headers=headers)
             return {"ok": True, "reachable": True, "message": "", "models": _parse_model_ids(resp)}
         except Exception:
             return {"ok": False, "reachable": False, "message": f"Could not reach {url}."}
@@ -3619,8 +3621,8 @@ async def validate_provider_credential(body: EnvVarUpdate, request: Request):
         params["key"] = value
 
     try:
-        with httpx.Client(timeout=httpx.Timeout(10.0)) as client:
-            resp = client.get(url, headers=headers, params=params)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+            resp = await client.get(url, headers=headers, params=params)
     except Exception:
         return {"ok": False, "reachable": False, "message": "Could not reach the provider to verify the key."}
 
@@ -6334,13 +6336,8 @@ async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
             status_code=400,
             detail="ids must contain at most 500 entries",
         )
-    from hermes_state import SessionDB
-    db = SessionDB()
-    try:
-        deleted = db.delete_sessions(body.ids)
-        return {"ok": True, "deleted": deleted}
-    finally:
-        db.close()
+    deleted = await _run_session_db(lambda db: db.delete_sessions(body.ids))
+    return {"ok": True, "deleted": deleted}
 
 
 @app.get("/api/sessions/empty/count")
@@ -6351,12 +6348,8 @@ async def count_empty_sessions_endpoint():
     UI hides the affordance so users aren't presented with a button
     that does nothing. Cheap, single-COUNT query.
     """
-    from hermes_state import SessionDB
-    db = SessionDB()
-    try:
-        return {"count": db.count_empty_sessions()}
-    finally:
-        db.close()
+    count = await _run_session_db(lambda db: db.count_empty_sessions())
+    return {"count": count}
 
 
 @app.delete("/api/sessions/empty")
@@ -6379,13 +6372,8 @@ async def delete_empty_sessions_endpoint():
     prune-on-startup pass. Matching that pre-existing trade-off keeps
     the two delete endpoints' DB-vs-disk behaviour consistent.
     """
-    from hermes_state import SessionDB
-    db = SessionDB()
-    try:
-        deleted = db.delete_empty_sessions()
-        return {"ok": True, "deleted": deleted}
-    finally:
-        db.close()
+    deleted = await _run_session_db(lambda db: db.delete_empty_sessions())
+    return {"ok": True, "deleted": deleted}
 
 
 @app.get("/api/sessions/stats")
@@ -6395,10 +6383,7 @@ async def get_session_stats():
     Registered before ``/api/sessions/{session_id}`` so the literal ``stats``
     path isn't captured as a session id by the parameterized route.
     """
-    from hermes_state import SessionDB
-
-    db = SessionDB()
-    try:
+    def _stats(db):
         total = db.session_count(include_archived=True)
         active_store = db.session_count(include_archived=False)
         archived = db.session_count(archived_only=True)
@@ -6417,8 +6402,8 @@ async def get_session_stats():
             "messages": messages,
             "by_source": by_source,
         }
-    finally:
-        db.close()
+
+    return await _run_session_db(_stats)
 
 
 def _open_session_db_for_profile(profile: Optional[str]):
@@ -6436,10 +6421,21 @@ def _open_session_db_for_profile(profile: Optional[str]):
     return SessionDB(db_path=Path(home) / "state.db")
 
 
+async def _run_session_db(fn, *, profile: Optional[str] = None):
+    """Execute ``fn(db)`` in a worker thread with a fresh SessionDB opened and closed there."""
+    def _worker():
+        db = _open_session_db_for_profile(profile)
+        try:
+            return fn(db)
+        finally:
+            db.close()
+
+    return await asyncio.to_thread(_worker)
+
+
 @app.get("/api/sessions/{session_id}")
 async def get_session_detail(session_id: str, profile: Optional[str] = None):
-    db = _open_session_db_for_profile(profile)
-    try:
+    def _query(db):
         sid = db.resolve_session_id(session_id)
         session = db.get_session(sid) if sid else None
         if not session:
@@ -6447,14 +6443,14 @@ async def get_session_detail(session_id: str, profile: Optional[str] = None):
         if profile:
             session["profile"] = _cron_profile_home(profile)[0]
         return session
-    finally:
-        db.close()
+
+    return await _run_session_db(_query, profile=profile)
 
 
 
 @app.get("/api/sessions/{session_id}/latest-descendant")
 async def get_session_latest_descendant(session_id: str):
-    latest, path = _session_latest_descendant(session_id)
+    latest, path = await asyncio.to_thread(_session_latest_descendant, session_id)
     if not latest:
         raise HTTPException(status_code=404, detail="Session not found")
     return {
@@ -6466,16 +6462,15 @@ async def get_session_latest_descendant(session_id: str):
 
 @app.get("/api/sessions/{session_id}/messages")
 async def get_session_messages(session_id: str, profile: Optional[str] = None):
-    db = _open_session_db_for_profile(profile)
-    try:
+    def _query(db):
         sid = db.resolve_session_id(session_id)
         if not sid:
             raise HTTPException(status_code=404, detail="Session not found")
         sid = db.resolve_resume_session_id(sid)
         messages = db.get_messages(sid)
         return {"session_id": sid, "messages": messages}
-    finally:
-        db.close()
+
+    return await _run_session_db(_query, profile=profile)
 
 
 @app.delete("/api/sessions/{session_id}")
@@ -6483,13 +6478,12 @@ async def delete_session_endpoint(session_id: str, profile: Optional[str] = None
     # ``profile`` deletes a session belonging to another (local) profile by
     # opening its state.db directly. Remote profiles never reach here — the
     # desktop routes their DELETE to the remote backend. Omit for current/default.
-    db = _open_session_db_for_profile(profile)
-    try:
+    def _delete(db):
         if not db.delete_session(session_id):
             raise HTTPException(status_code=404, detail="Session not found")
         return {"ok": True}
-    finally:
-        db.close()
+
+    return await _run_session_db(_delete, profile=profile)
 
 
 class SessionRename(BaseModel):
@@ -6508,8 +6502,7 @@ async def rename_session_endpoint(session_id: str, body: SessionRename):
     restores the session. Either field may be omitted. ``profile`` targets
     another profile's session.
     """
-    db = _open_session_db_for_profile(body.profile)
-    try:
+    def _rename(db):
         sid = db.resolve_session_id(session_id)
         if not sid:
             raise HTTPException(status_code=404, detail="Session not found")
@@ -6530,17 +6523,14 @@ async def rename_session_endpoint(session_id: str, body: SessionRename):
         if body.archived is not None:
             result["archived"] = bool(body.archived)
         return result
-    finally:
-        db.close()
+
+    return await _run_session_db(_rename, profile=body.profile)
 
 
 @app.get("/api/sessions/{session_id}/export")
 async def export_session_endpoint(session_id: str):
     """Export a single session (metadata + messages) as JSON."""
-    from hermes_state import SessionDB
-
-    db = SessionDB()
-    try:
+    def _export(db):
         sid = db.resolve_session_id(session_id)
         if not sid:
             raise HTTPException(status_code=404, detail="Session not found")
@@ -6548,8 +6538,8 @@ async def export_session_endpoint(session_id: str):
         if data is None:
             raise HTTPException(status_code=404, detail="Session not found")
         return data
-    finally:
-        db.close()
+
+    return await _run_session_db(_export)
 
 
 class SessionPrune(BaseModel):
@@ -6562,10 +6552,8 @@ async def prune_sessions_endpoint(body: SessionPrune):
     """Delete ended sessions older than N days (mirrors `hermes sessions prune`)."""
     if body.older_than_days < 1:
         raise HTTPException(status_code=400, detail="older_than_days must be >= 1")
-    from hermes_state import SessionDB
 
-    db = SessionDB()
-    try:
+    def _prune(db):
         sessions_dir = get_hermes_home() / "sessions"
         removed = db.prune_sessions(
             older_than_days=body.older_than_days,
@@ -6573,8 +6561,8 @@ async def prune_sessions_endpoint(body: SessionPrune):
             sessions_dir=sessions_dir if sessions_dir.exists() else None,
         )
         return {"ok": True, "removed": removed}
-    finally:
-        db.close()
+
+    return await _run_session_db(_prune)
 
 
 # ---------------------------------------------------------------------------
@@ -6777,34 +6765,37 @@ async def list_cron_job_runs(job_id: str, profile: Optional[str] = None, limit: 
     so the cost scales with the requested window and not the (unbounded) total
     cron history.
     """
-    selected = profile or _find_cron_job_profile(job_id)
-    # job_id may be a human name; resolve to the canonical id used in run-session ids.
-    canonical = job_id
-    if selected:
-        job = _call_cron_for_profile(selected, "get_job", job_id)
-        if job and job.get("id"):
-            canonical = str(job["id"])
-
     try:
         limit_n = max(1, min(int(limit), 100))
     except (TypeError, ValueError):
         limit_n = 20
 
-    db = _open_session_db_for_profile(selected)
-    try:
-        runs = db.list_cron_job_runs(canonical, limit=limit_n, offset=0)
-        now = time.time()
-        for s in runs:
-            s["is_active"] = (
-                s.get("ended_at") is None
-                and (now - s.get("last_active", s.get("started_at", 0))) < 300
-            )
-            s["archived"] = bool(s.get("archived"))
-            if selected:
-                s["profile"] = selected
-        return {"runs": runs, "limit": limit_n}
-    finally:
-        db.close()
+    def _load() -> Dict[str, Any]:
+        selected = profile or _find_cron_job_profile(job_id)
+        # job_id may be a human name; resolve to the canonical id used in run-session ids.
+        canonical = job_id
+        if selected:
+            job = _call_cron_for_profile(selected, "get_job", job_id)
+            if job and job.get("id"):
+                canonical = str(job["id"])
+
+        db = _open_session_db_for_profile(selected)
+        try:
+            runs = db.list_cron_job_runs(canonical, limit=limit_n, offset=0)
+            now = time.time()
+            for s in runs:
+                s["is_active"] = (
+                    s.get("ended_at") is None
+                    and (now - s.get("last_active", s.get("started_at", 0))) < 300
+                )
+                s["archived"] = bool(s.get("archived"))
+                if selected:
+                    s["profile"] = selected
+            return {"runs": runs, "limit": limit_n}
+        finally:
+            db.close()
+
+    return await asyncio.to_thread(_load)
 
 
 @app.post("/api/cron/jobs")
@@ -8031,29 +8022,32 @@ async def list_checkpoints():
     # total size so the dashboard can show what a prune would reclaim; the
     # actual prune is a spawned action so confirmation/pruning logic stays
     # in one place (the CLI).
-    cp_dir = get_hermes_home() / "checkpoints"
-    sessions = []
-    total_bytes = 0
-    if cp_dir.is_dir():
-        for child in sorted(cp_dir.iterdir()):
-            if not child.is_dir():
-                continue
-            size = 0
-            count = 0
-            for f in child.rglob("*"):
-                if f.is_file():
-                    try:
-                        size += f.stat().st_size
-                        count += 1
-                    except OSError:
-                        pass
-            total_bytes += size
-            sessions.append({
-                "session": child.name,
-                "files": count,
-                "bytes": size,
-            })
-    return {"sessions": sessions, "total_bytes": total_bytes}
+    def _scan() -> Dict[str, Any]:
+        cp_dir = get_hermes_home() / "checkpoints"
+        sessions = []
+        total_bytes = 0
+        if cp_dir.is_dir():
+            for child in sorted(cp_dir.iterdir()):
+                if not child.is_dir():
+                    continue
+                size = 0
+                count = 0
+                for f in child.rglob("*"):
+                    if f.is_file():
+                        try:
+                            size += f.stat().st_size
+                            count += 1
+                        except OSError:
+                            pass
+                total_bytes += size
+                sessions.append({
+                    "session": child.name,
+                    "files": count,
+                    "bytes": size,
+                })
+        return {"sessions": sessions, "total_bytes": total_bytes}
+
+    return await asyncio.to_thread(_scan)
 
 
 @app.post("/api/ops/checkpoints/prune")
@@ -8761,109 +8755,112 @@ async def list_profiles_endpoint():
 
 @app.post("/api/profiles")
 async def create_profile_endpoint(body: ProfileCreate):
-    from hermes_cli import profiles as profiles_mod
-    explicit_source = (body.clone_from or "").strip()
-    if explicit_source:
-        # Duplicating a specific profile: clone its config/skills/SOUL (or full
-        # state when clone_all) from the named source rather than "default".
-        clone = True
-        clone_from = explicit_source
-        clone_config = not body.clone_all
-    else:
-        clone = body.clone_from_default or body.clone_all
-        clone_from = "default" if clone else None
-        clone_config = body.clone_from_default and not body.clone_all
-    try:
-        path = profiles_mod.create_profile(
-            name=body.name,
-            clone_from=clone_from,
-            clone_all=body.clone_all,
-            clone_config=clone_config,
-            no_skills=body.no_skills,
-            description=body.description,
-        )
-        # Match the CLI's profile-create flow: fresh named profiles get the
-        # bundled skills installed. When cloning from default, create_profile()
-        # has already copied the source profile's skills, including any
-        # user-installed skills. When no_skills=True, create_profile() wrote
-        # the opt-out marker and seed_profile_skills() will no-op.
-        if not clone:
-            profiles_mod.seed_profile_skills(path, quiet=True)
-
-        # Match the CLI's profile-create flow: named profiles should get a
-        # wrapper in ~/.local/bin when the alias is safe to create.
-        collision = profiles_mod.check_alias_collision(body.name)
-        if not collision:
-            profiles_mod.create_wrapper_script(body.name)
-    except (ValueError, FileExistsError, FileNotFoundError) as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        _log.exception("POST /api/profiles failed")
-        raise HTTPException(status_code=500, detail=str(e))
-
-    # Optional explicit model assignment for the new profile. Best-effort:
-    # the profile already exists, so a model-write hiccup must not 500 the
-    # whole create — the user can set the model later from the Models page
-    # or `<profile> setup`.
-    provider = (body.provider or "").strip()
-    model = (body.model or "").strip()
-    model_set = False
-    if provider and model:
+    def _create() -> Dict[str, Any]:
+        from hermes_cli import profiles as profiles_mod
+        explicit_source = (body.clone_from or "").strip()
+        if explicit_source:
+            # Duplicating a specific profile: clone its config/skills/SOUL (or full
+            # state when clone_all) from the named source rather than "default".
+            clone = True
+            clone_from = explicit_source
+            clone_config = not body.clone_all
+        else:
+            clone = body.clone_from_default or body.clone_all
+            clone_from = "default" if clone else None
+            clone_config = body.clone_from_default and not body.clone_all
         try:
-            _write_profile_model(path, provider, model)
-            model_set = True
-        except Exception:
-            _log.exception("Setting model for new profile %s failed", body.name)
-
-    # Optional MCP servers. Best-effort, same rationale as model assignment.
-    mcp_written = 0
-    if body.mcp_servers:
-        try:
-            mcp_written = _write_profile_mcp_servers(path, body.mcp_servers)
-        except Exception:
-            _log.exception("Writing MCP servers for new profile %s failed", body.name)
-
-    # Optional "keep" skill selection — replace semantics. When the builder
-    # sends an explicit keep list, disable every seeded skill not in it.
-    # Best-effort. Skipped when keep_skills is empty (legacy: keep the bundle).
-    skills_disabled = 0
-    if body.keep_skills:
-        try:
-            skills_disabled = _disable_unselected_skills(path, body.keep_skills)
-        except Exception:
-            _log.exception("Applying skill selection for new profile %s failed", body.name)
-
-    # Optional skills-hub installs. Spawned async, scoped to the new profile
-    # via `-p <name>` (a fresh subprocess re-binds skills_hub.SKILLS_DIR to the
-    # profile's HERMES_HOME at import). Returns PIDs for the UI to poll.
-    hub_installs: List[Dict[str, Any]] = []
-    for identifier in body.hub_skills:
-        ident = (identifier or "").strip()
-        if not ident:
-            continue
-        try:
-            proc = _spawn_hermes_action(
-                ["-p", body.name, "skills", "install", ident],
-                "skills-install",
+            path = profiles_mod.create_profile(
+                name=body.name,
+                clone_from=clone_from,
+                clone_all=body.clone_all,
+                clone_config=clone_config,
+                no_skills=body.no_skills,
+                description=body.description,
             )
-            hub_installs.append({"identifier": ident, "pid": proc.pid})
-        except Exception:
-            _log.exception(
-                "Spawning hub-skill install %s for new profile %s failed",
-                ident,
-                body.name,
-            )
-            hub_installs.append({"identifier": ident, "pid": None})
+            # Match the CLI's profile-create flow: fresh named profiles get the
+            # bundled skills installed. When cloning from default, create_profile()
+            # has already copied the source profile's skills, including any
+            # user-installed skills. When no_skills=True, create_profile() wrote
+            # the opt-out marker and seed_profile_skills() will no-op.
+            if not clone:
+                profiles_mod.seed_profile_skills(path, quiet=True)
 
-    return {
-        "ok": True,
-        "name": body.name,
-        "path": str(path),
-        "model_set": model_set,
-        "mcp_written": mcp_written,
-        "skills_disabled": skills_disabled,
-        "hub_installs": hub_installs,
-    }
+            # Match the CLI's profile-create flow: named profiles should get a
+            # wrapper in ~/.local/bin when the alias is safe to create.
+            collision = profiles_mod.check_alias_collision(body.name)
+            if not collision:
+                profiles_mod.create_wrapper_script(body.name)
+        except (ValueError, FileExistsError, FileNotFoundError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            _log.exception("POST /api/profiles failed")
+            raise HTTPException(status_code=500, detail=str(e))
+
+        # Optional explicit model assignment for the new profile. Best-effort:
+        # the profile already exists, so a model-write hiccup must not 500 the
+        # whole create — the user can set the model later from the Models page
+        # or `<profile> setup`.
+        provider = (body.provider or "").strip()
+        model = (body.model or "").strip()
+        model_set = False
+        if provider and model:
+            try:
+                _write_profile_model(path, provider, model)
+                model_set = True
+            except Exception:
+                _log.exception("Setting model for new profile %s failed", body.name)
+
+        # Optional MCP servers. Best-effort, same rationale as model assignment.
+        mcp_written = 0
+        if body.mcp_servers:
+            try:
+                mcp_written = _write_profile_mcp_servers(path, body.mcp_servers)
+            except Exception:
+                _log.exception("Writing MCP servers for new profile %s failed", body.name)
+
+        # Optional "keep" skill selection — replace semantics. When the builder
+        # sends an explicit keep list, disable every seeded skill not in it.
+        # Best-effort. Skipped when keep_skills is empty (legacy: keep the bundle).
+        skills_disabled = 0
+        if body.keep_skills:
+            try:
+                skills_disabled = _disable_unselected_skills(path, body.keep_skills)
+            except Exception:
+                _log.exception("Applying skill selection for new profile %s failed", body.name)
+
+        # Optional skills-hub installs. Spawned async, scoped to the new profile
+        # via `-p <name>` (a fresh subprocess re-binds skills_hub.SKILLS_DIR to the
+        # profile's HERMES_HOME at import). Returns PIDs for the UI to poll.
+        hub_installs: List[Dict[str, Any]] = []
+        for identifier in body.hub_skills:
+            ident = (identifier or "").strip()
+            if not ident:
+                continue
+            try:
+                proc = _spawn_hermes_action(
+                    ["-p", body.name, "skills", "install", ident],
+                    "skills-install",
+                )
+                hub_installs.append({"identifier": ident, "pid": proc.pid})
+            except Exception:
+                _log.exception(
+                    "Spawning hub-skill install %s for new profile %s failed",
+                    ident,
+                    body.name,
+                )
+                hub_installs.append({"identifier": ident, "pid": None})
+
+        return {
+            "ok": True,
+            "name": body.name,
+            "path": str(path),
+            "model_set": model_set,
+            "mcp_written": mcp_written,
+            "skills_disabled": skills_disabled,
+            "hub_installs": hub_installs,
+        }
+
+    return await asyncio.to_thread(_create)
 
 
 @app.get("/api/profiles/active")
@@ -9612,11 +9609,9 @@ async def update_config_raw(body: RawConfigUpdate, profile: Optional[str] = None
 
 @app.get("/api/analytics/usage")
 async def get_usage_analytics(days: int = 30):
-    from hermes_state import SessionDB
-    from agent.insights import InsightsEngine
+    def _query(db):
+        from agent.insights import InsightsEngine
 
-    db = SessionDB()
-    try:
         cutoff = time.time() - (days * 86400)
         cur = db._conn.execute("""
             SELECT date(started_at, 'unixepoch') as day,
@@ -9675,8 +9670,8 @@ async def get_usage_analytics(days: int = 30):
             "period_days": days,
             "skills": skills,
         }
-    finally:
-        db.close()
+
+    return await _run_session_db(_query)
 
 
 @app.get("/api/analytics/models")
@@ -9686,10 +9681,7 @@ async def get_models_analytics(days: int = 30):
     Returns token/cost/session breakdown per model plus capability metadata
     from models.dev (context window, vision, tools, reasoning, etc.).
     """
-    from hermes_state import SessionDB
-
-    db = SessionDB()
-    try:
+    def _query(db):
         cutoff = time.time() - (days * 86400)
 
         cur = db._conn.execute("""
@@ -9768,8 +9760,8 @@ async def get_models_analytics(days: int = 30):
             "totals": totals,
             "period_days": days,
         }
-    finally:
-        db.close()
+
+    return await _run_session_db(_query)
 
 
 # ---------------------------------------------------------------------------
