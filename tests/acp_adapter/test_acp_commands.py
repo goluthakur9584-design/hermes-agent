@@ -1,3 +1,4 @@
+import asyncio
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -196,3 +197,71 @@ async def test_acp_prompt_drains_queued_turns_after_current_run():
     assert state.queued_prompts == []
     agent_messages = [u for _sid, u in conn.updates if getattr(u, "session_update", None) == "agent_message_chunk"]
     assert len(agent_messages) >= 2
+
+
+@pytest.mark.asyncio
+async def test_acp_prompt_releases_runtime_lock_before_session_update():
+    """Queuing a prompt must release runtime_lock before awaiting session_update."""
+    acp_agent, state, _fake, _conn = make_agent_and_state()
+    state.is_running = True
+    state.current_prompt_text = "active turn"
+
+    first_update_started = asyncio.Event()
+    second_update_started = asyncio.Event()
+    release_updates = asyncio.Event()
+
+    class YieldingConn(CaptureConn):
+        async def session_update(self, *args, **kwargs):
+            await super().session_update(*args, **kwargs)
+            if len(self.updates) == 1:
+                first_update_started.set()
+            elif len(self.updates) == 2:
+                second_update_started.set()
+            await release_updates.wait()
+
+    conn = YieldingConn()
+    acp_agent.on_connect(conn)
+
+    first_prompt = asyncio.create_task(
+        acp_agent.prompt(
+            session_id=state.session_id,
+            prompt=[TextContentBlock(type="text", text="queued prompt 1")],
+        )
+    )
+
+    try:
+        await asyncio.wait_for(first_update_started.wait(), timeout=1.0)
+        assert not state.runtime_lock.locked()
+
+        cancel_task = asyncio.create_task(acp_agent.cancel(session_id=state.session_id))
+        second_prompt = asyncio.create_task(
+            acp_agent.prompt(
+                session_id=state.session_id,
+                prompt=[TextContentBlock(type="text", text="queued prompt 2")],
+            )
+        )
+
+        await asyncio.wait_for(cancel_task, timeout=1.0)
+        await asyncio.wait_for(second_update_started.wait(), timeout=1.0)
+
+        release_updates.set()
+        resp_1, resp_2 = await asyncio.wait_for(
+            asyncio.gather(first_prompt, second_prompt),
+            timeout=1.0,
+        )
+    finally:
+        release_updates.set()
+
+    assert resp_1.stop_reason == "end_turn"
+    assert resp_2.stop_reason == "end_turn"
+    assert state.queued_prompts == ["queued prompt 1", "queued prompt 2"]
+    assert state.cancel_event is not None and state.cancel_event.is_set()
+    assert state.interrupted_prompt_text == "active turn"
+    texts = [
+        getattr(getattr(update, "content", None), "text", None)
+        for _sid, update in conn.updates
+    ]
+    assert texts == [
+        "Queued for the next turn. (1 queued)",
+        "Queued for the next turn. (2 queued)",
+    ]
