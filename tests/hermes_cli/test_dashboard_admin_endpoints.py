@@ -414,6 +414,99 @@ class TestSessionManagementEndpoints:
         assert {"total", "active_store", "archived", "messages", "by_source"} <= set(body)
         assert body["total"] >= 1
 
+    def test_stats_endpoint_query_count_and_beyond_10000_sessions(self, monkeypatch):
+        """GET /api/sessions/stats must execute <=3 SQL queries and return exact counts >10,000."""
+        import hermes_state
+        from hermes_state import SessionDB
+
+        db = SessionDB()
+        base = 1_700_000_000.0
+        with db._lock:
+            db._conn.execute("BEGIN")
+            db._conn.executemany(
+                "INSERT INTO sessions (id, source, started_at, archived) VALUES (?, ?, ?, ?)",
+                [(f"bulk-cli-{i}", "cli", base + i, 0) for i in range(6010)]
+                + [(f"bulk-tg-{i}", "telegram", base + 6010 + i, 0) for i in range(4010)],
+            )
+            db._conn.execute("COMMIT")
+        db.close()
+
+        queries: list[str] = []
+        orig_init = SessionDB.__init__
+
+        def traced_init(self_db, *args, **kwargs):
+            orig_init(self_db, *args, **kwargs)
+            self_db._conn.set_trace_callback(queries.append)
+
+        monkeypatch.setattr(hermes_state.SessionDB, "__init__", traced_init)
+        r = self.client.get("/api/sessions/stats")
+        assert r.status_code == 200
+        body = r.json()
+        # Includes the fixture's 'sess-x' (cli) + 6010 cli + 4010 telegram = 10021
+        assert body["total"] == 10021
+        assert body["by_source"] == {"cli": 6011, "telegram": 4010}
+        sql_queries = [q for q in queries if not q.lstrip().upper().startswith("PRAGMA")]
+        assert len(sql_queries) <= 3, f"Expected <=3 SQL queries, got {len(sql_queries)}"
+
+    def test_status_endpoint_active_sessions_plain_and_compression_tip(self, monkeypatch):
+        """GET /api/status must match legacy active_sessions count for plain + compressed tips in 1 query."""
+        import time
+        import hermes_state
+        from hermes_state import SessionDB
+
+        now = time.time()
+        db = SessionDB()
+        with db._lock:
+            db._conn.execute("BEGIN")
+            # Mark fixture session stale/closed so it doesn't interfere
+            db._conn.execute(
+                "UPDATE sessions SET started_at = ?, ended_at = ? WHERE id = 'sess-x'",
+                (now - 1000, now - 900),
+            )
+            # 1. Plain active session
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, started_at, ended_at) VALUES ('status-plain', 'cli', ?, NULL)",
+                (now - 20,),
+            )
+            # 2. Stale open session
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, started_at, ended_at) VALUES ('status-stale', 'cli', ?, NULL)",
+                (now - 900,),
+            )
+            # 3. Active compression-chain tip (old root, active continuation tip)
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, started_at, ended_at, end_reason) "
+                "VALUES ('status-comp-root', 'cli', ?, ?, 'compression')",
+                (now - 2000, now - 1500),
+            )
+            db._conn.execute(
+                "INSERT INTO sessions (id, source, parent_session_id, started_at, ended_at) "
+                "VALUES ('status-comp-tip', 'cli', 'status-comp-root', ?, NULL)",
+                (now - 10,),
+            )
+            db._conn.execute("COMMIT")
+        legacy_expected = sum(
+            1
+            for s in db.list_sessions_rich(limit=50)
+            if s.get("ended_at") is None
+            and (now - s.get("last_active", s.get("started_at", 0))) < 300
+        )
+        db.close()
+
+        queries: list[str] = []
+        orig_init = SessionDB.__init__
+
+        def traced_init(self_db, *args, **kwargs):
+            orig_init(self_db, *args, **kwargs)
+            self_db._conn.set_trace_callback(queries.append)
+
+        monkeypatch.setattr(hermes_state.SessionDB, "__init__", traced_init)
+        r = self.client.get("/api/status")
+        assert r.status_code == 200
+        assert r.json()["active_sessions"] == legacy_expected == 2
+        sql_queries = [q for q in queries if not q.lstrip().upper().startswith("PRAGMA")]
+        assert len(sql_queries) == 1, f"Expected 1 SQL query, got {len(sql_queries)}"
+
     def test_rename(self):
         r = self.client.patch("/api/sessions/sess-x", json={"title": "Renamed"})
         assert r.status_code == 200 and r.json()["title"] == "Renamed"

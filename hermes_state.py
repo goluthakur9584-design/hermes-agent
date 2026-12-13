@@ -596,6 +596,14 @@ CREATE INDEX IF NOT EXISTS idx_compression_locks_expires ON compression_locks(ex
 DEFERRED_INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_messages_session_active
     ON messages(session_id, active, timestamp);
+CREATE INDEX IF NOT EXISTS idx_sessions_archived_started
+    ON sessions(archived, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_parent_started
+    ON sessions(parent_session_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_end_reason_compression
+    ON sessions(end_reason) WHERE end_reason = 'compression';
+CREATE INDEX IF NOT EXISTS idx_messages_session_role_ts_id
+    ON messages(session_id, role, timestamp, id);
 """
 
 FTS_SQL = """
@@ -2061,59 +2069,92 @@ class SessionDB:
         # pass id_query=None.
         id_needle = (id_query or "").strip().lower()
         if order_by_last_active:
-            # Compute effective_last_active by walking each surfaced session's
-            # compression-continuation chain forward in SQL and taking the MAX
-            # timestamp across the chain. This lets us ORDER BY + LIMIT at SQL
-            # level instead of fetching every row and sorting in Python, while
-            # still surfacing old compression roots whose live tip is fresh.
-            #
-            # The CTE seeds from rows the outer WHERE admits (roots + branch
-            # children), then recursively joins forward through
-            # compression-continuation edges using the same criteria as
-            # get_compression_tip (parent.end_reason='compression' AND
-            # child.started_at >= parent.ended_at).
-            outer_where = where_sql
+            # Compute effective_last_active by filtering candidates ONCE, then
+            # walking only compressed roots (end_reason = 'compression') forward
+            # through compression-continuation edges to find the latest activity
+            # timestamp across each chain. This avoids scanning `sessions` twice
+            # and skips the recursive CTE entirely for non-compressed sessions.
+            id_filter_sql = ""
             id_params: List[Any] = []
             if id_needle:
                 # Admit a surfaced row if its own id or any id in its forward
-                # compression chain matches the needle. LIKE with a leading
-                # wildcard can't use an index, but the chain membership and
-                # the small result set keep this bounded — far cheaper than
-                # fetching every session and scanning in Python.
-                id_clause = (
-                    "EXISTS (SELECT 1 FROM chain cq"
-                    "        WHERE cq.root_id = s.id"
-                    "          AND LOWER(cq.cur_id) LIKE ? ESCAPE '\\')"
+                # compression chain matches the needle.
+                id_filter_sql = (
+                    "WHERE ("
+                    "    LOWER(c.id) LIKE ? ESCAPE '\\'"
+                    "    OR ("
+                    "        c.end_reason = 'compression'"
+                    "        AND EXISTS ("
+                    "            SELECT 1 FROM chain cq"
+                    "            WHERE cq.root_id = c.id"
+                    "              AND cq.depth > 0"
+                    "              AND LOWER(cq.cur_id) LIKE ? ESCAPE '\\'"
+                    "        )"
+                    "    )"
+                    ")"
                 )
                 like_pattern = (
                     "%"
                     + id_needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                     + "%"
                 )
-                id_params = [like_pattern]
-                outer_where = (
-                    f"{where_sql} AND {id_clause}" if where_sql else f"WHERE {id_clause}"
-                )
+                id_params = [like_pattern, like_pattern]
             query = f"""
-                WITH RECURSIVE chain(root_id, cur_id) AS (
-                    SELECT s.id, s.id FROM sessions s {where_sql}
-                    UNION ALL
-                    SELECT c.root_id, child.id
-                    FROM chain c
-                    JOIN sessions parent ON parent.id = c.cur_id
-                    JOIN sessions child ON child.parent_session_id = c.cur_id
-                    WHERE parent.end_reason = 'compression'
-                      AND child.started_at >= parent.ended_at
+                WITH RECURSIVE candidates AS (
+                    SELECT s.id,
+                           s.started_at,
+                           s.ended_at,
+                           s.end_reason,
+                           COALESCE(
+                               (SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id = s.id),
+                               s.started_at
+                           ) AS last_active
+                    FROM sessions s
+                    {where_sql}
                 ),
-                chain_max AS (
+                chain(root_id, cur_id, cur_ended_at, cur_end_reason, cur_started_at, depth) AS (
+                    SELECT c.id, c.id, c.ended_at, c.end_reason, c.started_at, 0
+                    FROM candidates c
+                    WHERE c.end_reason = 'compression'
+                    UNION ALL
+                    SELECT ch.root_id,
+                           child.id,
+                           child.ended_at,
+                           child.end_reason,
+                           child.started_at,
+                           ch.depth + 1
+                    FROM chain ch
+                    JOIN sessions child ON child.parent_session_id = ch.cur_id
+                    WHERE ch.depth < 100
+                      AND ch.cur_end_reason = 'compression'
+                      AND child.started_at >= ch.cur_ended_at
+                ),
+                chain_descendant_max AS (
                     SELECT
-                        root_id,
+                        ch.root_id,
                         MAX(COALESCE(
-                            (SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id = cur_id),
-                            (SELECT started_at FROM sessions ss WHERE ss.id = cur_id)
-                        )) AS effective_last_active
-                    FROM chain
-                    GROUP BY root_id
+                            (SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id = ch.cur_id),
+                            ch.cur_started_at
+                        )) AS desc_last_active
+                    FROM chain ch
+                    WHERE ch.depth > 0
+                    GROUP BY ch.root_id
+                ),
+                ranked AS (
+                    SELECT
+                        c.id,
+                        c.last_active,
+                        CASE
+                            WHEN cdm.desc_last_active IS NOT NULL
+                             AND cdm.desc_last_active > c.last_active
+                            THEN cdm.desc_last_active
+                            ELSE c.last_active
+                        END AS _effective_last_active
+                    FROM candidates c
+                    LEFT JOIN chain_descendant_max cdm ON cdm.root_id = c.id
+                    {id_filter_sql}
+                    ORDER BY _effective_last_active DESC, c.started_at DESC, c.id DESC
+                    LIMIT ? OFFSET ?
                 )
                 SELECT s.*,
                     COALESCE(
@@ -2123,20 +2164,14 @@ class SessionDB:
                          ORDER BY m.timestamp, m.id LIMIT 1),
                         ''
                     ) AS _preview_raw,
-                    COALESCE(
-                        (SELECT MAX(m2.timestamp) FROM messages m2 WHERE m2.session_id = s.id),
-                        s.started_at
-                    ) AS last_active,
-                    COALESCE(cm.effective_last_active, s.started_at) AS _effective_last_active
-                FROM sessions s
-                LEFT JOIN chain_max cm ON cm.root_id = s.id
-                {outer_where}
-                ORDER BY _effective_last_active DESC, s.started_at DESC, s.id DESC
-                LIMIT ? OFFSET ?
+                    r.last_active,
+                    r._effective_last_active
+                FROM ranked r
+                JOIN sessions s ON s.id = r.id
+                ORDER BY r._effective_last_active DESC, s.started_at DESC, s.id DESC
             """
-            # WHERE params apply twice (CTE seed + outer select); the id filter
-            # only applies to the outer select.
-            params = params + params + id_params + [limit, offset]
+            # WHERE params apply once (candidates CTE); id_params apply to ranked.
+            params = params + id_params + [limit, offset]
         else:
             query = f"""
                 SELECT s.*,
@@ -2164,51 +2199,134 @@ class SessionDB:
         for row in rows:
             s = dict(row)
             # Build the preview from the raw substring
-            raw = s.pop("_preview_raw", "").strip()
-            if raw:
-                text = raw[:60]
-                s["preview"] = text + ("..." if len(raw) > 60 else "")
-            else:
-                s["preview"] = ""
+            s["preview"] = self._format_preview(s.pop("_preview_raw", ""))
             # Drop the internal ordering column so callers see a clean dict.
             s.pop("_effective_last_active", None)
             sessions.append(s)
 
-        # Project compression roots forward to their tips. Each row whose
-        # end_reason is 'compression' has a continuation child; replace the
-        # surfaced fields (id, message_count, title, last_active, ended_at,
-        # end_reason, preview) with the tip's values so the list entry acts
-        # as the live conversation. Keep the root's started_at to preserve
-        # chronological ordering by original conversation start.
+        # Project compression roots forward to their tips in a single batched
+        # SQL query. Each row whose end_reason is 'compression' may have a
+        # continuation child; replace the surfaced fields (id, message_count,
+        # title, last_active, ended_at, end_reason, preview, etc.) with the
+        # tip's values so the list entry acts as the live conversation. Keep
+        # the root's started_at to preserve chronological ordering by original
+        # conversation start.
         if project_compression_tips and not include_children:
-            projected = []
-            for s in sessions:
-                if s.get("end_reason") != "compression":
-                    projected.append(s)
-                    continue
-                tip_id = self.get_compression_tip(s["id"])
-                if tip_id == s["id"]:
-                    projected.append(s)
-                    continue
-                tip_row = self._get_session_rich_row(tip_id)
-                if not tip_row:
-                    projected.append(s)
-                    continue
-                # Preserve the root's started_at for stable sort order, but
-                # surface the tip's identity and activity data.
-                merged = dict(s)
-                for key in (
-                    "id", "ended_at", "end_reason", "message_count",
-                    "tool_call_count", "title", "last_active", "preview",
-                    "model", "system_prompt", "cwd",
-                ):
-                    if key in tip_row:
-                        merged[key] = tip_row[key]
-                merged["_lineage_root_id"] = s["id"]
-                projected.append(merged)
-            sessions = projected
+            compressed_root_ids = [
+                s["id"] for s in sessions if s.get("end_reason") == "compression"
+            ]
+            tips_by_root = (
+                self._get_compression_tips_rich(compressed_root_ids)
+                if compressed_root_ids
+                else {}
+            )
+            if tips_by_root:
+                projected = []
+                for s in sessions:
+                    tip_row = tips_by_root.get(s["id"])
+                    if not tip_row:
+                        projected.append(s)
+                        continue
+                    # Preserve the root's started_at for stable sort order, but
+                    # surface the tip's identity and activity data.
+                    merged = dict(s)
+                    for key in (
+                        "id", "ended_at", "end_reason", "message_count",
+                        "tool_call_count", "title", "last_active", "preview",
+                        "model", "system_prompt", "cwd",
+                    ):
+                        if key in tip_row:
+                            merged[key] = tip_row[key]
+                    merged["_lineage_root_id"] = s["id"]
+                    projected.append(merged)
+                sessions = projected
 
         return sessions
+
+    @staticmethod
+    def _format_preview(raw: str) -> str:
+        """Format a raw 63-char preview substring into the 60-char display preview."""
+        cleaned = (raw or "").strip()
+        if not cleaned:
+            return ""
+        text = cleaned[:60]
+        return text + ("..." if len(cleaned) > 60 else "")
+
+    def _get_compression_tips_rich(self, root_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+        """Resolve terminal compression tips and their enriched rows in one batched query.
+
+        Mirrors ``get_compression_tip`` + ``_get_session_rich_row`` semantics for
+        a batch of compressed root ids, returning ``{root_id: enriched_tip_row}``
+        only for roots that actually advance to a distinct continuation tip.
+        """
+        if not root_ids:
+            return {}
+        unique_roots = list(dict.fromkeys(root_ids))
+        tips_by_root: Dict[str, Dict[str, Any]] = {}
+        chunk_size = 500
+        for i in range(0, len(unique_roots), chunk_size):
+            chunk = unique_roots[i : i + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            query = f"""
+                WITH RECURSIVE tip_walk(root_id, cur_id, depth) AS (
+                    SELECT s.id, s.id, 0
+                    FROM sessions s
+                    WHERE s.id IN ({placeholders})
+                    UNION ALL
+                    SELECT tw.root_id,
+                           (
+                               SELECT child.id
+                               FROM sessions child
+                               WHERE child.parent_session_id = tw.cur_id
+                                 AND child.started_at >= parent.ended_at
+                               ORDER BY child.started_at DESC
+                               LIMIT 1
+                           ),
+                           tw.depth + 1
+                    FROM tip_walk tw
+                    JOIN sessions parent ON parent.id = tw.cur_id
+                    WHERE tw.depth < 100
+                      AND parent.end_reason = 'compression'
+                      AND EXISTS (
+                          SELECT 1 FROM sessions child
+                          WHERE child.parent_session_id = tw.cur_id
+                            AND child.started_at >= parent.ended_at
+                      )
+                ),
+                tips AS (
+                    SELECT root_id, cur_id AS tip_id
+                    FROM (
+                        SELECT root_id, cur_id,
+                               ROW_NUMBER() OVER (PARTITION BY root_id ORDER BY depth DESC) AS rn
+                        FROM tip_walk
+                    )
+                    WHERE rn = 1 AND cur_id != root_id
+                )
+                SELECT t.root_id AS _tip_root_id,
+                    s.*,
+                    COALESCE(
+                        (SELECT SUBSTR(REPLACE(REPLACE(m.content, X'0A', ' '), X'0D', ' '), 1, 63)
+                         FROM messages m
+                         WHERE m.session_id = s.id AND m.role = 'user' AND m.content IS NOT NULL
+                         ORDER BY m.timestamp, m.id LIMIT 1),
+                        ''
+                    ) AS _preview_raw,
+                    COALESCE(
+                        (SELECT MAX(m2.timestamp) FROM messages m2 WHERE m2.session_id = s.id),
+                        s.started_at
+                    ) AS last_active
+                FROM tips t
+                JOIN sessions s ON s.id = t.tip_id
+            """
+            with self._lock:
+                cursor = self._conn.execute(query, chunk)
+                rows = cursor.fetchall()
+            for row in rows:
+                tip = dict(row)
+                root_id = tip.pop("_tip_root_id")
+                tip["preview"] = self._format_preview(tip.pop("_preview_raw", ""))
+                tips_by_root[root_id] = tip
+        return tips_by_root
 
     def list_cron_job_runs(
         self,
@@ -3684,6 +3802,126 @@ class SessionDB:
                 )
             else:
                 cursor = self._conn.execute("SELECT COUNT(*) FROM messages")
+            return cursor.fetchone()[0]
+
+    def get_session_stats(self) -> Dict[str, Any]:
+        """Compute session-store statistics in 3 SQL queries.
+
+        Returns ``{"total", "active_store", "archived", "messages", "by_source"}``:
+        - ``total``, ``active_store``, ``archived``: conditional aggregation over
+          all rows in ``sessions`` (matching ``session_count`` defaults).
+        - ``messages``: total row count in ``messages``.
+        - ``by_source``: SQL ``GROUP BY`` over listable sessions using the exact
+          visibility predicates of ``list_sessions_rich(include_archived=True)``,
+          with no 10,000-row cap.
+        """
+        counts_sql = """
+            SELECT
+                COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN archived = 0 THEN 1 ELSE 0 END), 0) AS active_store,
+                COALESCE(SUM(CASE WHEN archived = 1 THEN 1 ELSE 0 END), 0) AS archived
+            FROM sessions
+        """
+        by_source_sql = f"""
+            SELECT COALESCE(NULLIF(s.source, ''), 'cli') AS src, COUNT(*) AS cnt
+            FROM sessions s
+            WHERE {_LISTABLE_CHILD_SQL}
+              AND {_delegate_from_json('s.model_config')} IS NULL
+            GROUP BY 1
+        """
+        with self._lock:
+            counts_row = self._conn.execute(counts_sql).fetchone()
+            messages = self._conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            by_source = {
+                row[0]: row[1]
+                for row in self._conn.execute(by_source_sql).fetchall()
+            }
+        return {
+            "total": counts_row[0],
+            "active_store": counts_row[1],
+            "archived": counts_row[2],
+            "messages": messages,
+            "by_source": by_source,
+        }
+
+    def count_active_sessions(
+        self,
+        window_seconds: float = 300.0,
+        now: Optional[float] = None,
+    ) -> int:
+        """Count open listable sessions with activity within ``window_seconds`` in 1 SQL query.
+
+        Preserves compression-tip projection semantics: a non-archived listable
+        root whose ``end_reason = 'compression'`` counts as active if its
+        terminal continuation tip has ``ended_at IS NULL`` and ``last_active``
+        within ``window_seconds`` of ``now``.
+        """
+        cutoff = (time.time() if now is None else now) - window_seconds
+        query = f"""
+            WITH RECURSIVE compressed_roots AS (
+                SELECT s.id
+                FROM sessions s
+                WHERE {_LISTABLE_CHILD_SQL}
+                  AND {_delegate_from_json('s.model_config')} IS NULL
+                  AND s.archived = 0
+                  AND s.end_reason = 'compression'
+            ),
+            tip_walk(root_id, cur_id, depth) AS (
+                SELECT cr.id, cr.id, 0
+                FROM compressed_roots cr
+                UNION ALL
+                SELECT tw.root_id,
+                       (
+                           SELECT child.id
+                           FROM sessions child
+                           WHERE child.parent_session_id = tw.cur_id
+                             AND child.started_at >= parent.ended_at
+                           ORDER BY child.started_at DESC
+                           LIMIT 1
+                       ),
+                       tw.depth + 1
+                FROM tip_walk tw
+                JOIN sessions parent ON parent.id = tw.cur_id
+                WHERE tw.depth < 100
+                  AND parent.end_reason = 'compression'
+                  AND EXISTS (
+                      SELECT 1 FROM sessions child
+                      WHERE child.parent_session_id = tw.cur_id
+                        AND child.started_at >= parent.ended_at
+                  )
+            ),
+            tips AS (
+                SELECT cur_id AS tip_id
+                FROM (
+                    SELECT root_id, cur_id,
+                           ROW_NUMBER() OVER (PARTITION BY root_id ORDER BY depth DESC) AS rn
+                    FROM tip_walk
+                )
+                WHERE rn = 1
+            ),
+            open_effective AS (
+                SELECT s.id, s.started_at
+                FROM sessions s
+                WHERE {_LISTABLE_CHILD_SQL}
+                  AND {_delegate_from_json('s.model_config')} IS NULL
+                  AND s.archived = 0
+                  AND (s.end_reason IS NULL OR s.end_reason != 'compression')
+                  AND s.ended_at IS NULL
+                UNION ALL
+                SELECT tip.id, tip.started_at
+                FROM tips t
+                JOIN sessions tip ON tip.id = t.tip_id
+                WHERE tip.ended_at IS NULL
+            )
+            SELECT COUNT(*)
+            FROM open_effective oe
+            WHERE COALESCE(
+                (SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id = oe.id),
+                oe.started_at
+            ) > ?
+        """
+        with self._lock:
+            cursor = self._conn.execute(query, (cutoff,))
             return cursor.fetchone()[0]
 
     # =========================================================================
