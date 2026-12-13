@@ -1,27 +1,37 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import type { StatusResponse } from "@/lib/api";
+import { useVisibilityPolling } from "@/hooks/useVisibilityPolling";
 
 const POLL_MS = 10_000;
 
 /**
- * Light-weight status poll for the app shell (sidebar). The Status page uses
- * its own faster interval; we keep this slower to avoid duplicate load.
+ * Light-weight visibility-aware status poll for the app shell (sidebar and
+ * StatusProvider consumers).
  */
 export function useSidebarStatus() {
   const [status, setStatus] = useState<StatusResponse | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    const load = () => {
-      api
-        .getStatus()
-        .then(setStatus)
-        .catch(() => {});
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
     };
-    load();
-    const id = setInterval(load, POLL_MS);
-    return () => clearInterval(id);
   }, []);
+
+  const load = useCallback(async () => {
+    try {
+      const next = await api.getStatus();
+      if (mountedRef.current) {
+        setStatus(next);
+      }
+    } catch {
+      // Keep last known status across transient errors.
+    }
+  }, []);
+
+  useVisibilityPolling(load, POLL_MS, true);
 
   return status;
 }
